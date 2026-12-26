@@ -3909,6 +3909,21 @@ describe('PageSession', () => {
       expect(observed).toBeLessThanOrEqual(4 * count + 5);
       expect(reads).toBeLessThanOrEqual(2 * count);
       expect(styles).toBe(0);
+      for (const displayStyle of ['none', 'highlight']) {
+        observed = 0;
+        nodeValue.mockClear();
+        style.mockClear();
+        session.applySettings({displayStyle});
+        await vi.advanceTimersByTimeAsync(500);
+        // Move the text out of or into its wrapper. No source restoration or recollection.
+        expect(observed).toBeLessThanOrEqual(3 * count);
+        expect(nodeValue.mock.calls.length).toBeLessThanOrEqual(count);
+        expect(style.mock.calls.length).toBeLessThanOrEqual(count);
+        expect(document.querySelectorAll('[data-translight-replacement-text]'))
+          .toHaveLength(displayStyle === 'none' ? 0 : count);
+        expect(document.querySelector('p').textContent).toBe(translated);
+        expect(vi.getTimerCount()).toBe(0);
+      }
       expect(collect).not.toHaveBeenCalled();
       expect(document.querySelector('p').textContent).toBe(translated);
     } finally {
@@ -3976,6 +3991,81 @@ describe('PageSession', () => {
       expect(vi.getTimerCount()).toBe(0);
       session.stop();
       expect(main.innerHTML).toBe(row.repeat(count));
+    } finally {
+      observer.disconnect();
+      vi.restoreAllMocks();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([100, 200])('limits settings updates to the affected presentation of %i observed paragraphs', async (count) => {
+    document.title = 'An English title';
+    document.body.innerHTML = '<main lang="en">' + Array.from({length: count}, (_, i) =>
+      `<p>This is English story number ${i}.</p>`).join('') + '</main>';
+    const main = document.querySelector('main');
+    const translated = '고정된 한국어 번역문입니다.';
+    const translate = vi.fn(async (text) => text === 'An English title' ? '한국어 제목' : translated);
+    const session = new PageSession({
+      generation: 82, document, provider: makeProvider({translate}), settings: {translatePageTitle: false}
+    });
+    const changes = [];
+    const observer = new MutationObserver((records) => changes.push(...records));
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      await vi.advanceTimersByTimeAsync(500);
+      const {renderer} = session;
+      const labels = [...main.querySelectorAll('[data-translight-text]')];
+      expect(labels).toHaveLength(count);
+      expect(translate).toHaveBeenCalledTimes(count);
+      const visits = countVisits(renderer.records, 'values');
+      const reads = [
+        vi.spyOn(window, 'getComputedStyle'),
+        vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get'),
+        vi.spyOn(Element.prototype, 'getBoundingClientRect')
+      ];
+      const timers = vi.spyOn(globalThis, 'setTimeout');
+      const frames = vi.spyOn(window, 'requestAnimationFrame');
+      observer.observe(main, {subtree: true, attributes: true, childList: true, characterData: true});
+      observer.observe(renderer.style, {childList: true});
+      const check = async (settings, {sheet = 0, styles = 0, requests = 0} = {}) => {
+        const before = visits();
+        translate.mockClear();
+        changes.length = 0;
+        for (const spy of [...reads, timers, frames]) spy.mockClear();
+        session.applySettings(settings);
+        await vi.advanceTimersByTimeAsync(500);
+        const body = changes.filter(({target}) => target !== renderer.style);
+        expect.soft({
+          visits: visits() - before,
+          bodyWrites: body.length,
+          styles: body.filter(({attributeName}) => attributeName === 'data-translight-style').length,
+          sheet: changes.length - body.length,
+          requests: translate.mock.calls.length,
+          layout: reads.reduce((sum, spy) => sum + spy.mock.calls.length, 0),
+          scheduled: timers.mock.calls.length + frames.mock.calls.length,
+          pending: vi.getTimerCount()
+        }, JSON.stringify(settings)).toEqual({
+          visits: styles, bodyWrites: styles, styles, sheet, requests, layout: 0, scheduled: 0, pending: 0
+        });
+        expect(labels.every((node) => node.isConnected && node.textContent === translated)).toBe(true);
+      };
+
+      await check(session.settings);
+      await check({autoTranslateSameSite: true});
+      await check({
+        styleColor: '  #fff4bf ', bold: 'false', autoTranslateSites: ['https://example.com'], targetLanguage: 'invalid'
+      });
+      expect(session.settings).toMatchObject({autoTranslateSameSite: true, autoTranslateSites: ['example.com']});
+      await check({translatePageTitle: true}, {requests: 1});
+      expect(document.title).toBe('한국어 제목');
+      await check({translatePageTitle: false});
+      expect(document.title).toBe('An English title');
+      await check({styleColor: '#ACCDEF', textColor: '#374ABC'}, {sheet: 1});
+      await check({bold: true, italic: true}, {sheet: 1});
+      await check({displayStyle: 'solid-border'}, {styles: count});
+      expect(main.querySelectorAll('translight-translation[data-translight-style="solid-border"]')).toHaveLength(count);
     } finally {
       observer.disconnect();
       vi.restoreAllMocks();
