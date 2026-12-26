@@ -317,9 +317,7 @@ function getSourceLayoutWidth(element, computedStyle) {
 }
 
 function syncSourceLayout(record, {
-  sourceStyle, parentStyle,
-  deferGridReservation = false,
-  reservationParents
+  sourceStyle, parentStyle, reservationParents
 } = {}) {
   const {element, translation, placement} = record ?? {};
   if (!element || !translation?.style || record.translationSuppressed) return;
@@ -343,10 +341,12 @@ function syncSourceLayout(record, {
   // title bar cannot absorb the generated block's default vertical margins.
   const isFixedHeightHeading = placement === 'inside' && isFixedHeightLayoutHeading(element);
   syncFixedHeightHeadingText(record);
-  setStyleValue(translation.style, 'margin', isGridOwnedLayout || isFixedHeightHeading ? '0' : '');
+  setStyleValue(translation.style, 'margin', isGridOwnedLayout || isFixedHeightHeading ? '0px' : '');
   if (placement?.kind === GRID_LAYOUT_ANCHORED_PLACEMENT) {
-    const parent = syncGridLayoutReservation(record, {defer: deferGridReservation});
-    if (deferGridReservation && parent) reservationParents?.add(parent);
+    const width = gridAnchorWidth(element);
+    setStyleValue(translation.style, 'max-width', width == null ? 'none' : `${width}px`);
+    setStyleValue(translation.style, 'white-space', width == null ? 'nowrap' : 'normal');
+    syncGridLayoutReservation(record, reservationParents);
     return;
   }
   if (placement?.kind === GRID_LAYOUT_EXTERNAL_PLACEMENT) {
@@ -546,16 +546,29 @@ function gridChildIsInFirstRow(element) {
   return true;
 }
 
-function visualGridRowCount(parent, children) {
-  const rects = children.map((child) => child.getBoundingClientRect?.());
-  if (!rects.length || rects.some((rect) => {
-    const width = Number(rect?.width);
-    const height = Number(rect?.height);
-    return !Number.isFinite(rect?.top) || (!Number.isFinite(width) || !Number.isFinite(height)) ||
-      (width <= 0 && height <= 0);
-  })) return null;
-  const firstTop = Number(rects[0].top);
-  return rects.every((rect) => Math.abs(Number(rect.top) - firstTop) <= 1) ? 1 : 2;
+function visualGridRowCount(parent, children, widths) {
+  const items = children.map((child) => ({child, rect: child.getBoundingClientRect?.()}))
+    .filter(({rect}) => Number.isFinite(rect?.top) && (rect.width > 0 || rect.height > 0));
+  if (!items.length) return null;
+  const firstTop = items[0].rect.top;
+  if (items.some(({rect}) => Math.abs(rect.top - firstTop) > 1)) return 2;
+
+  // Grid placement and order can differ from DOM order. An absolute label
+  // starts inside its source border and may use the gap up to the next item.
+  const bounds = parent.getBoundingClientRect();
+  if (bounds.width > 0) {
+    items.sort((a, b) => a.rect.left - b.rect.left);
+    for (const [index, {child, rect}] of items.entries()) {
+      const right = Math.min(bounds.right, items[index + 1]?.rect.left ?? bounds.right);
+      const left = rect.left + child.clientLeft;
+      widths.set(child, left < bounds.left ? 0 : right - left);
+    }
+  }
+  return items.length === children.length ? 1 : null;
+}
+
+function gridAnchorWidth(element) {
+  return gridLayoutSafetyCache.get(element.parentElement)?.widths?.get(element);
 }
 
 function gridLayoutSafetySignature(parent, style) {
@@ -637,7 +650,8 @@ function gridHasSingleRow(parent) {
     return result;
   }
 
-  const visualRows = visualGridRowCount(parent, children);
+  const widths = new WeakMap();
+  const visualRows = visualGridRowCount(parent, children, widths);
   if (visualRows != null) {
     result = visualRows === 1;
   } else if (children.length <= 1) {
@@ -651,7 +665,7 @@ function gridHasSingleRow(parent) {
       result = /\bcolumn\b/iu.test(autoFlow) || children.length <= columnCount;
     }
   }
-  gridLayoutSafetyCache.set(parent, {...signature, result});
+  gridLayoutSafetyCache.set(parent, {...signature, result, widths});
   return result;
 }
 
@@ -701,8 +715,6 @@ function applyGridAnchor({element, translation, renderer, placement}) {
   translation.style.setProperty('top', '100%', 'important');
   translation.style.setProperty('left', '0', 'important');
   translation.style.setProperty('width', 'max-content', 'important');
-  translation.style.setProperty('max-width', 'none', 'important');
-  translation.style.setProperty('white-space', 'nowrap', 'important');
   translation.style.setProperty('margin', '0', 'important');
   placement.inlinePosition = inlinePosition;
 }
@@ -1320,11 +1332,11 @@ function detachTranslationForPresentation(record) {
   record.translationSuppressed = true;
 }
 
-function applyPlacement(record, plan) {
+function applyPlacement(record, plan, reservationParents) {
   const {element, translation, renderer} = record;
   const {placement, parent, reference, region, before} = plan;
   const changed = record.placement !== placement;
-  if (changed) cleanupGridLayoutPlacement(record);
+  if (changed) cleanupGridLayoutPlacement(record, reservationParents);
   record.placement = placement;
   record.placementParent = element.parentElement;
   if (plan.suppress) {
@@ -1363,10 +1375,13 @@ function applyPlacement(record, plan) {
 
 function updateGridLayoutReservation(parent, entry) {
   if (!parent || !entry) return;
-  if (!entry.dirty) return;
-  entry.dirty = false;
-  let reservedHeight = 0;
-  for (const height of entry.heights.values()) reservedHeight = Math.max(reservedHeight, height);
+  // Insertion only grows the maximum. Scan once after a batch that
+  // shrank or removed the previous tallest label.
+  if (entry.maxHeight == null) {
+    entry.maxHeight = 0;
+    for (const height of entry.heights.values()) entry.maxHeight = Math.max(entry.maxHeight, height);
+  }
+  const reservedHeight = entry.maxHeight;
   if (reservedHeight > 0) {
     const value = `${entry.baseMarginBottom + Math.ceil(reservedHeight)}px`;
     entry.inlineMarginBottom = applyGridStyle(parent.style, 'margin-bottom', value, entry.inlineMarginBottom);
@@ -1376,40 +1391,37 @@ function updateGridLayoutReservation(parent, entry) {
   gridLayoutReservations.delete(parent);
 }
 
-function syncGridLayoutReservation(record, {defer = false} = {}) {
-  if (record?.placement?.kind !== GRID_LAYOUT_ANCHORED_PLACEMENT) return null;
-  const {translation} = record;
-  const parent = record.placement.reservationParent;
-  if (!parent) return null;
+function syncGridLayoutReservation(record, reservationParents) {
+  if (record?.placement?.kind !== GRID_LAYOUT_ANCHORED_PLACEMENT) return;
+  const {translation, placement} = record;
+  const parent = placement.reservationParent;
+  if (!parent) return;
   let entry = gridLayoutReservations.get(parent);
-  if (!translation?.isConnected || translation.parentNode !== record.placement.anchor) {
-    if (entry?.heights.delete(record)) entry.dirty = true;
-    if (!defer) updateGridLayoutReservation(parent, entry);
-    return parent;
-  }
+  const previous = entry?.heights.get(record) ?? 0;
+  const height = translation?.isConnected && translation.parentNode === placement.anchor
+    ? Number(translation.getBoundingClientRect().height) || Number(translation.offsetHeight) || 0
+    : 0;
+  if (height === previous) return;
   if (!entry) {
-    const view = parent.ownerDocument?.defaultView;
-    const computedStyle = view?.getComputedStyle?.(parent);
     entry = {
       heights: new Map(),
-      baseMarginBottom: Number.parseFloat(getStyleValue(computedStyle, 'margin-bottom')) || 0,
-      inlineMarginBottom: null,
-      dirty: true
+      maxHeight: 0,
+      baseMarginBottom: Number.parseFloat(getComputedStyleValue(parent, 'margin-bottom')) || 0,
+      inlineMarginBottom: null
     };
     gridLayoutReservations.set(parent, entry);
   }
-  const rect = translation.getBoundingClientRect?.();
-  const height = Number(rect?.height) || Number(translation.offsetHeight) || 0;
-  if (height > 0) {
-    if (entry.heights.get(record) !== height) {
-      entry.heights.set(record, height);
-      entry.dirty = true;
-    }
-  } else if (entry.heights.delete(record)) {
-    entry.dirty = true;
+  if (height > 0) entry.heights.set(record, height);
+  else entry.heights.delete(record);
+  if (entry.maxHeight == null || (previous === entry.maxHeight && height < previous)) {
+    entry.maxHeight = null;
+  } else if (height > entry.maxHeight) {
+    entry.maxHeight = height;
+  } else {
+    return;
   }
-  if (!defer) updateGridLayoutReservation(parent, entry);
-  return parent;
+  if (reservationParents) reservationParents.add(parent);
+  else updateGridLayoutReservation(parent, entry);
 }
 
 function flushGridLayoutReservations(parents) {
@@ -1428,8 +1440,7 @@ function cleanupGridLayoutPlacement(record, reservationParents) {
   }
   translation?.parentNode?.removeChild(translation);
   if (record.placement.kind === GRID_LAYOUT_ANCHORED_PLACEMENT) {
-    const parent = syncGridLayoutReservation(record, {defer: Boolean(reservationParents)});
-    if (parent) reservationParents?.add(parent);
+    syncGridLayoutReservation(record, reservationParents);
     const {inlinePosition} = record.placement;
     if (inlinePosition && matchesGridStyle(element.style, 'position', inlinePosition)) {
       restoreGridStyle(element.style, 'position', inlinePosition);
@@ -1883,9 +1894,17 @@ function desiredGridLayoutPlacementKind(element, layout, beforeLink = false) {
   // The anchored layout can only paint a label below its source.
   if (beforeLink) return GRID_LAYOUT_EXTERNAL_PLACEMENT;
   const parent = element.parentElement;
-  return gridHasSingleRow(parent) && !hasHiddenOverflowBetween(element, parent)
-    ? GRID_LAYOUT_ANCHORED_PLACEMENT
-    : GRID_LAYOUT_EXTERNAL_PLACEMENT;
+  if (!gridHasSingleRow(parent) || hasHiddenOverflowBetween(element, parent)) {
+    return GRID_LAYOUT_EXTERNAL_PLACEMENT;
+  }
+  const width = gridAnchorWidth(element);
+  // Wrapping cannot split a Korean glyph. Choose the external path before
+  // insertion so moving the label cannot flip the decision on every resize.
+  if (width != null) {
+    const fontSize = layout?.sourceStyle?.fontSize ?? getComputedStyleValue(element, 'font-size');
+    if (width < (Number.parseFloat(fontSize) || 1)) return GRID_LAYOUT_EXTERNAL_PLACEMENT;
+  }
+  return GRID_LAYOUT_ANCHORED_PLACEMENT;
 }
 
 function gridLayoutPlacementMatches(record, kind) {
@@ -1975,7 +1994,9 @@ export class TranslationRenderer {
   updatePresentation(settings = {}) {
     this.presentation = normalizePresentation({...this.presentation, ...settings});
     this.updateStyleSheet();
-    for (const record of this.records.values()) this.applyRecordPresentation(record);
+    const reservationParents = new Set();
+    for (const record of this.records.values()) this.applyRecordPresentation(record, {reservationParents});
+    flushGridLayoutReservations(reservationParents);
   }
 
   reconcileSourcePosition(element) {
@@ -2005,11 +2026,11 @@ export class TranslationRenderer {
     }
   }
 
-  relocateRecord(record) {
-    this.applyRecordPresentation(record, {relocate: true});
+  relocateRecord(record, reservationParents) {
+    this.applyRecordPresentation(record, {relocate: true, reservationParents});
   }
 
-  reconcileGridLayoutPlacement(record) {
+  reconcileGridLayoutPlacement(record, reservationParents) {
     if (!isGridLayoutPlacement(record?.placement)) return;
     if (record.placement.kind === GRID_LAYOUT_EXTERNAL_PLACEMENT) {
       consumeGridExternalOrderChanges(gridLayoutExternalSources.get(record.translation)?.group);
@@ -2018,11 +2039,14 @@ export class TranslationRenderer {
       record.inlineLinks.length > 0;
     const kind = desiredGridLayoutPlacementKind(record.element, undefined, beforeLink);
     if (kind && gridLayoutPlacementMatches(record, kind)) return;
-    this.relocateRecord(record);
+    this.relocateRecord(record, reservationParents);
+    return true;
   }
 
   handleLayoutResize(entries) {
     const affectedRecords = new Set();
+    const resizedLabels = new Set();
+    const grids = new Set();
     for (const entry of entries ?? []) {
       const records = this.layoutRecordsByTarget.get(entry?.target);
       if (!records?.size) continue;
@@ -2031,22 +2055,21 @@ export class TranslationRenderer {
       this.layoutTargetWidths.set(entry.target, currentWidth);
       if (currentWidth != null && previousWidth != null && currentWidth === previousWidth &&
           ![...records].some((record) => isGridLayoutPlacement(record.placement))) continue;
-      for (const record of records) affectedRecords.add(record);
+      for (const record of records) {
+        if (record.translation === entry.target) {
+          resizedLabels.add(record);
+          continue;
+        }
+        affectedRecords.add(record);
+        if (isGridLayoutPlacement(record.placement)) grids.add(record.element.parentElement);
+      }
     }
-    const reservationParents = new Set();
-    const safetyParents = new Set();
-    for (const record of affectedRecords) {
-      const parent = record.element?.parentElement;
-      if (isGridLayoutSource(record.element) && parent) safetyParents.add(parent);
+    // A resized item can move the boundary of its neighbor without resizing
+    // the grid. Expand each affected group only once per observer delivery.
+    for (const grid of grids) {
+      for (const record of this.layoutRecordsByTarget.get(grid) ?? []) affectedRecords.add(record);
     }
-    for (const parent of safetyParents) invalidateGridLayoutSafety(parent);
-    for (const record of affectedRecords) {
-      if (this.records.get(record.sourceId) !== record) continue;
-      this.reconcileGridLayoutPlacement(record);
-      this.observeSourceLayout(record);
-      syncSourceLayout(record, {deferGridReservation: true, reservationParents});
-    }
-    flushGridLayoutReservations(reservationParents);
+    this.syncLayoutRecords(affectedRecords, resizedLabels);
   }
 
   observeLayoutTarget(element, record) {
@@ -2080,7 +2103,8 @@ export class TranslationRenderer {
     }
     const nextTargets = isGridLayoutPlacement(record.placement)
       ? [...new Set([record.element, record.placement.reservationParent,
-        record.placement.gridParent, record.placement.anchor].filter(Boolean))]
+        record.placement.gridParent, record.placement.anchor,
+        record.placement.reservationParent && record.translation].filter(Boolean))]
       : isSiblingPlacement(record.placement) && !LAYOUT_DISPLAYS.has(sourceStyle?.display ?? getDisplay(record.element))
         ? [record.element, record.element.parentElement].filter(Boolean)
         : [];
@@ -2100,17 +2124,25 @@ export class TranslationRenderer {
   }
 
   syncLayouts() {
+    this.syncLayoutRecords(new Set(this.records.values()));
+  }
+
+  syncLayoutRecords(records, resizedLabels = []) {
     const reservationParents = new Set();
     const safetyParents = new Set();
-    for (const record of this.records.values()) {
+    for (const record of records) {
       const parent = record.element?.parentElement;
       if (isGridLayoutSource(record.element) && parent) safetyParents.add(parent);
     }
     for (const parent of safetyParents) invalidateGridLayoutSafety(parent);
-    for (const record of this.records.values()) {
-      this.reconcileGridLayoutPlacement(record);
+    for (const record of records) {
+      if (this.records.get(record.sourceId) !== record) continue;
+      if (this.reconcileGridLayoutPlacement(record, reservationParents)) continue;
       this.observeSourceLayout(record);
-      syncSourceLayout(record, {deferGridReservation: true, reservationParents});
+      syncSourceLayout(record, {reservationParents});
+    }
+    for (const record of resizedLabels) {
+      if (!records.has(record)) syncGridLayoutReservation(record, reservationParents);
     }
     flushGridLayoutReservations(reservationParents);
   }
@@ -2573,7 +2605,7 @@ export class TranslationRenderer {
     });
   }
 
-  applyRecordPresentation(record, {relocate = false, fresh = false} = {}) {
+  applyRecordPresentation(record, {relocate = false, fresh = false, reservationParents} = {}) {
     const {element, translation} = record;
     if (record.fallbackMode) {
       restoreGridLayoutFallbackDisplay(record);
@@ -2598,12 +2630,12 @@ export class TranslationRenderer {
       restoreAttribute(translation, STYLE_ATTRIBUTE, plan.style);
       setTranslationText(translation, plan.text);
     }
-    applyPlacement(record, plan);
+    applyPlacement(record, plan, reservationParents);
     this.observeSourceLayout(record, plan.layout);
     if (!plan.suppress) {
       neutralizeHostTransforms(translation, element);
       syncSourceTypography(record, plan.layout);
-      syncSourceLayout(record, plan.layout);
+      syncSourceLayout(record, {...plan.layout, reservationParents});
       syncPsnProfilesOverview(record);
       // With styling off the old plain-text replacement inherited the site's
       // color and font. Do not apply the user's highlight colors in its place.
@@ -2612,7 +2644,7 @@ export class TranslationRenderer {
         setStyleValue(translation.style, name, inherit ? 'inherit' : '');
       }
     } else {
-      syncGridLayoutReservation(record);
+      syncGridLayoutReservation(record, reservationParents);
     }
     if (plan.inlineLinks) {
       if (!record.linkLayout) {
