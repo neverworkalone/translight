@@ -316,9 +316,7 @@ function getSourceLayoutWidth(element, computedStyle) {
   return `${width + horizontalExtras}px`;
 }
 
-function syncSourceLayout(record, {
-  sourceStyle, parentStyle, reservationParents
-} = {}) {
+function syncSourceLayout(record, {sourceStyle, parentStyle, borderBox, siblingWrites} = {}) {
   const {element, translation, placement} = record ?? {};
   if (!element || !translation?.style || record.translationSuppressed) return;
   let isGridOwnedLayout = isGridLayoutPlacement(placement);
@@ -346,7 +344,6 @@ function syncSourceLayout(record, {
     const width = gridAnchorWidth(element);
     setStyleValue(translation.style, 'max-width', width == null ? 'none' : `${width}px`);
     setStyleValue(translation.style, 'white-space', width == null ? 'nowrap' : 'normal');
-    syncGridLayoutReservation(record, reservationParents);
     return;
   }
   if (placement?.kind === GRID_LAYOUT_EXTERNAL_PLACEMENT) {
@@ -387,9 +384,20 @@ function syncSourceLayout(record, {
     property,
     getStyleValue(computedStyle, property)
   ]));
-  const layoutWidth = getSourceLayoutWidth(element, computedStyle);
+  // A window resize can already have applied this border-box width. A
+  // matching horizontal observer entry saves a second offsetWidth read.
+  // Still measure margins, which may have changed independently.
+  const observedWidth = Math.round(borderBox?.inlineSize);
+  const layoutWidth = observedWidth > 0 && (!computedStyle.writingMode || computedStyle.writingMode === 'horizontal-tb') &&
+    translation.style.width === `${observedWidth}px`
+    ? translation.style.width
+    : getSourceLayoutWidth(element, computedStyle);
   if (layoutWidth) values.set('width', layoutWidth);
+  if (siblingWrites) siblingWrites.push({translation, values});
+  else applySiblingLayout(translation, values);
+}
 
+function applySiblingLayout(translation, values) {
   for (const [property, value] of values) {
     setStyleValue(translation.style, property, value);
   }
@@ -698,9 +706,7 @@ function restoreGridStyle(style, property, snapshot) {
   else style.removeProperty(property);
 }
 
-function applyGridAnchor({element, translation, renderer, placement}) {
-  const view = element.ownerDocument?.defaultView;
-  const sourcePosition = view?.getComputedStyle?.(element)?.position;
+function applyGridAnchor({element, translation, renderer, placement}, sourcePosition) {
   const inlinePosition = !sourcePosition || sourcePosition === 'static'
     ? applyGridStyle(element.style, 'position', 'relative')
     : null;
@@ -1340,7 +1346,7 @@ function applyPlacement(record, plan, reservationParents) {
     return;
   }
   if (placement.kind === GRID_LAYOUT_ANCHORED_PLACEMENT) {
-    if (placement.inlinePosition === undefined) applyGridAnchor(record);
+    if (placement.inlinePosition === undefined) applyGridAnchor(record, plan.layout.sourceStyle.position);
     appendIfNeeded(element, translation);
     return;
   }
@@ -1436,12 +1442,12 @@ function cleanupGridLayoutPlacement(record, reservationParents) {
   restoreGridLayoutFallbackDisplay(record);
 }
 
-function preserveGridLayoutFallbackDisplay(record) {
+function preserveGridLayoutFallbackDisplay(record, sourceDisplay) {
   const placement = record?.placement;
   const element = record?.element;
   if (!isGridLayoutPlacement(placement) || !element?.style ||
       placement.fallbackDisplay) return;
-  const display = getDisplay(element);
+  const display = sourceDisplay ?? getDisplay(element);
   if (!display || display === 'none') return;
   placement.fallbackDisplay = applyGridStyle(element.style, 'display', display);
   record.renderer.rememberGridWrite(element, 'display');
@@ -2153,6 +2159,7 @@ export class TranslationRenderer {
     const affectedRecords = new Set();
     const resizedLabels = new Set();
     const grids = new Set();
+    const borderBoxes = new Map();
     for (const entry of entries ?? []) {
       const records = this.layoutRecordsByTarget.get(entry?.target);
       if (!records?.size) continue;
@@ -2161,6 +2168,7 @@ export class TranslationRenderer {
       this.layoutTargetWidths.set(entry.target, currentWidth);
       if (currentWidth != null && previousWidth != null && currentWidth === previousWidth &&
           ![...records].some((record) => isGridLayoutPlacement(record.placement))) continue;
+      if (entry.borderBoxSize?.length === 1) borderBoxes.set(entry.target, entry.borderBoxSize[0]);
       for (const record of records) {
         if (record.translation === entry.target) {
           resizedLabels.add(record);
@@ -2175,7 +2183,7 @@ export class TranslationRenderer {
     for (const grid of grids) {
       for (const record of this.layoutRecordsByTarget.get(grid) ?? []) affectedRecords.add(record);
     }
-    this.syncLayoutRecords(affectedRecords, resizedLabels);
+    this.syncLayoutRecords(affectedRecords, resizedLabels, borderBoxes);
   }
 
   observeLayoutTarget(element, record) {
@@ -2233,20 +2241,29 @@ export class TranslationRenderer {
     this.syncLayoutRecords(new Set(this.records.values()));
   }
 
-  syncLayoutRecords(records, resizedLabels = []) {
+  syncLayoutRecords(records, resizedLabels = [], borderBoxes) {
     const reservationParents = new Set();
     const safetyParents = new Set();
+    const styles = new Map();
+    const siblingWrites = [];
+    const anchored = [];
     for (const record of records) {
       const parent = record.element?.parentElement;
-      if (isGridLayoutSource(record.element) && parent) safetyParents.add(parent);
+      const sourceStyle = this.document.defaultView.getComputedStyle(record.element);
+      styles.set(record, sourceStyle);
+      if (isGridLayoutSource(record.element, {sourceStyle}) && parent) safetyParents.add(parent);
     }
     for (const parent of safetyParents) invalidateGridLayoutSafety(parent);
     for (const record of records) {
       if (this.records.get(record.sourceId) !== record) continue;
       if (this.reconcileGridLayoutPlacement(record, reservationParents)) continue;
-      this.observeSourceLayout(record);
-      syncSourceLayout(record, {reservationParents});
+      const sourceStyle = styles.get(record);
+      this.observeSourceLayout(record, {sourceStyle});
+      syncSourceLayout(record, {sourceStyle, borderBox: borderBoxes?.get(record.element), siblingWrites});
+      if (record.placement?.kind === GRID_LAYOUT_ANCHORED_PLACEMENT) anchored.push(record);
     }
+    for (const {translation, values} of siblingWrites) applySiblingLayout(translation, values);
+    for (const record of anchored) syncGridLayoutReservation(record, reservationParents);
     for (const record of resizedLabels) {
       if (!records.has(record)) syncGridLayoutReservation(record, reservationParents);
     }
@@ -2607,10 +2624,10 @@ export class TranslationRenderer {
     record.presentedText = values.join('');
   }
 
-  hideFallbackSource(record) {
+  hideFallbackSource(record, sourceDisplay) {
     const {element, placement} = record;
     if (isGridLayoutPlacement(placement)) {
-      preserveGridLayoutFallbackDisplay(record);
+      preserveGridLayoutFallbackDisplay(record, sourceDisplay);
       const hiddenPlacement = placement.kind === GRID_LAYOUT_ANCHORED_PLACEMENT
         ? GRID_LAYOUT_ANCHORED_HIDDEN_PLACEMENT
         : GRID_LAYOUT_EXTERNAL_HIDDEN_PLACEMENT;
@@ -2712,7 +2729,16 @@ export class TranslationRenderer {
     });
   }
 
-  applyRecordPresentation(record, {relocate = false, fresh = false, reservationParents} = {}) {
+  styleTranslation(record, plan) {
+    const {element, translation} = record;
+    neutralizeHostTransforms(translation, element);
+    syncSourceTypography(record, plan.layout);
+    syncSourceLayout(record, plan.layout);
+    syncPsnProfilesOverview(record);
+    syncParagraphStyle(record, plan.style);
+  }
+
+  applyRecordPresentation(record, {relocate = false, fresh = false, reservationParents, prepared} = {}) {
     const {element, translation} = record;
     if (record.fallbackMode) {
       restoreGridLayoutFallbackDisplay(record);
@@ -2727,7 +2753,7 @@ export class TranslationRenderer {
         this.snapshotSourceText(record);
       }
     }
-    const plan = planPresentation(record, this.presentation);
+    const plan = prepared ?? planPresentation(record, this.presentation);
     record.keepParagraph = plan.keepParagraph;
     const styled = plan.mode === TRANSLATION_MODES.TRANSLATION_ORIGINAL;
     if (!plan.replacement && !plan.inlineLinks) this.restoreSourceText(record);
@@ -2740,15 +2766,8 @@ export class TranslationRenderer {
     }
     applyPlacement(record, plan, reservationParents);
     this.observeSourceLayout(record, plan.layout);
-    if (!plan.suppress) {
-      neutralizeHostTransforms(translation, element);
-      syncSourceTypography(record, plan.layout);
-      syncSourceLayout(record, {...plan.layout, reservationParents});
-      syncPsnProfilesOverview(record);
-      syncParagraphStyle(record, plan.style);
-    } else {
-      syncGridLayoutReservation(record, reservationParents);
-    }
+    if (!prepared && !plan.suppress) this.styleTranslation(record, plan);
+    if (!prepared) syncGridLayoutReservation(record, reservationParents);
     if (plan.inlineLinks) {
       if (!record.linkLayout) {
         displayInlineLinks(record);
@@ -2760,7 +2779,7 @@ export class TranslationRenderer {
       this.applyReplacementAttributes(record, {styled});
     } else if (!relocate || plan.hideSource || element.hasAttribute(REPLACED_ATTRIBUTE)) {
       this.clearReplacementAttributes(record);
-      if (plan.hideSource) this.hideFallbackSource(record);
+      if (plan.hideSource) this.hideFallbackSource(record, plan.layout?.sourceStyle.display);
     }
   }
 
@@ -2928,11 +2947,56 @@ export class TranslationRenderer {
     if (record) record.pendingHash = sourceHash;
   }
 
-  insert(block) {
-    return block.segment ? this.insertSegment(block) : this.insertSource(block);
+  insertBatch(blocks, targetLanguage, isCurrent, onError) {
+    const pending = [];
+    let count = 0;
+    const flush = () => {
+      if (!pending.length) return;
+      const parents = new Set();
+      const anchored = [];
+      for (const {block, record, plan} of pending) {
+        if (!isCurrent(block) || !record.element.isConnected) continue;
+        try {
+          // The next sibling may itself have acquired a preceding label.
+          if (isSiblingPlacement(plan.placement) && plan.reference !== record.element) {
+            plan.reference = record.element.nextSibling;
+          }
+          this.attachSource(record, plan);
+          count++;
+          if (plan.placement.kind === GRID_LAYOUT_ANCHORED_PLACEMENT) anchored.push(record);
+        } catch (error) {
+          onError(error, block);
+        }
+      }
+      pending.length = 0;
+      // Absolute labels need their final wrapped height. Read all of them
+      // before changing the bottom margin of any shared parent.
+      for (const record of anchored) syncGridLayoutReservation(record, parents);
+      flushGridLayoutReservations(parents);
+    };
+    for (const block of blocks) {
+      try {
+        // Splits, linked table groups and updates depend on the current
+        // connected DOM. Finish earlier writes before validating their range.
+        const immediate = block.segment || block.tableLinked || this.hasRecord(block.element);
+        if (immediate) flush();
+        if (!isCurrent(block) || !block.element.isConnected ||
+            (!block.segment && !this.canApplyResult(block, targetLanguage))) continue;
+        if (this.insert({...block, targetLanguage}, immediate ? null : {pending, flush})) count++;
+      } catch (error) {
+        onError(error, block);
+      }
+    }
+    flush();
+    return count;
   }
 
-  insertSource({element, sourceId, sourceHash, translatedText, text, mixedContent = false, tableLinked = null}) {
+  insert(block, batch) {
+    return block.segment ? this.insertSegment(block) : this.insertSource(block, batch);
+  }
+
+  insertSource(block, batch) {
+    const {element, sourceId, sourceHash, translatedText, text, mixedContent = false, tableLinked = null} = block;
     if (!element?.parentNode || !sourceId) return null;
     const existing = this.recordsByElement.get(element);
     const pendingHash = existing?.pendingHash;
@@ -3031,6 +3095,28 @@ export class TranslationRenderer {
       renderer: this,
       recoveryAttempts: 0
     };
+    if (batch) {
+      const plan = planPresentation(record, this.presentation);
+      // Custom anchors resolve against their live siblings. Link replacement
+      // can start more work while committing, so keep it on the direct path.
+      if (plan.layout && !plan.inlineLinks) {
+        record.placement = plan.placement;
+        record.keepParagraph = plan.keepParagraph;
+        if (!plan.suppress) this.styleTranslation(record, plan);
+        // Chrome computed styles are live. Consume them while the new label
+        // is detached and retain only the values needed during placement.
+        const {display, position} = plan.layout.sourceStyle;
+        plan.layout = {sourceStyle: {display, position}};
+        batch.pending.push({block, record, plan});
+        return null;
+      }
+      batch.flush();
+    }
+    return this.attachSource(record);
+  }
+
+  attachSource(record, prepared) {
+    const {element, sourceId, sourceHash, translation} = record;
     element.setAttribute(SOURCE_ATTRIBUTE, sourceId);
     if (sourceHash) element.setAttribute(SOURCE_HASH_ATTRIBUTE, sourceHash);
     element.removeAttribute(PENDING_SOURCE_HASH_ATTRIBUTE);
@@ -3038,8 +3124,8 @@ export class TranslationRenderer {
     element.setAttribute(SESSION_ATTRIBUTE, this.sessionId);
     this.records.set(sourceId, record);
     this.recordsByElement.set(element, record);
-    if (tableLinkedGroup) tableLinkedGroup.records.add(record);
-    this.applyRecordPresentation(record, {fresh: true});
+    if (isTableLinkedPlacement(record.placement)) record.placement.group.records.add(record);
+    this.applyRecordPresentation(record, {fresh: true, prepared});
     return translation;
   }
 
