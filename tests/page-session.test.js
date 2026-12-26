@@ -2450,6 +2450,201 @@ describe('PageSession', () => {
     session.stop();
   });
 
+  async function startWithPendingTitle() {
+    document.title = 'First story.';
+    document.body.innerHTML = '<p>This is the first story.</p>';
+    const requests = [];
+    const session = new PageSession({
+      generation: 72,
+      document,
+      settings: {translatePageTitle: false},
+      provider: makeProvider({
+        translate: (text) => {
+          if (text === 'This is the first story.') return Promise.resolve('본문입니다.');
+          const {promise, resolve} = Promise.withResolvers();
+          requests.push({text, resolve});
+          return promise;
+        }
+      })
+    });
+    await session.start();
+    session.applySettings({translatePageTitle: true});
+    return {session, requests};
+  }
+
+  it.each(['observe', 'disable', 'route', 'stop', 'response queued'])(
+    'preserves a site title during the first title request (%s)', async (action) => {
+      vi.useFakeTimers();
+      const {session, requests} = await startWithPendingTitle();
+      const siteTitle = '새로운 제목입니다.';
+      const writes = [];
+      const observer = new MutationObserver((records) => writes.push(...records));
+      observer.observe(document.querySelector('title'), {subtree: true, childList: true, characterData: true});
+      try {
+        expect(requests.map(({text}) => text)).toEqual(['First story.']);
+        // A queued continuation can run before the title observer sees the edit.
+        if (action === 'response queued') requests[0].resolve('첫 기사입니다.');
+        document.title = siteTitle;
+        if (action === 'disable') session.applySettings({translatePageTitle: false});
+        if (action === 'route') {
+          session.beginRouteChange({routeGeneration: 1});
+          session.applyRouteDecision({routeGeneration: 1, continueTranslation: true});
+        }
+        if (action === 'stop') session.stop();
+        await vi.advanceTimersByTimeAsync(500);
+        const before = document.title;
+        if (action !== 'response queued') requests[0].resolve('첫 기사입니다.');
+        await vi.advanceTimersByTimeAsync(500);
+        const after = document.title;
+        expect(document.body.textContent).toBe(action === 'stop'
+          ? 'This is the first story.' : 'This is the first story.본문입니다.');
+        session.stop();
+        await vi.advanceTimersByTimeAsync(500);
+        expect([before, after, document.title]).toEqual([siteTitle, siteTitle, siteTitle]);
+        expect(requests.map(({text}) => text)).toEqual(['First story.']);
+        expect(writes).toHaveLength(1);
+      } finally {
+        observer.disconnect();
+        session.stop({notify: false});
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('does not recreate a removed title when the pending response arrives', async () => {
+    const {session, requests} = await startWithPendingTitle();
+    try {
+      document.querySelector('title').remove();
+      await wait(0);
+      requests[0].resolve('첫 기사입니다.');
+      await wait(0);
+      expect(document.querySelector('title')).toBeNull();
+      session.stop();
+      expect(document.querySelector('title')).toBeNull();
+    } finally {
+      session.stop({notify: false});
+    }
+  });
+
+  it('applies only the latest English title and restores its source on stop', async () => {
+    const {session, requests} = await startWithPendingTitle();
+    try {
+      const replacement = document.createElement('title');
+      replacement.textContent = 'Second story.';
+      document.querySelector('title').replaceWith(replacement);
+      await wait(0);
+      document.title = 'Third story.';
+      await wait(0);
+      // A new head mutation while the same title is pending must not restart it.
+      const meta = document.createElement('meta');
+      document.head.append(meta);
+      await wait(0);
+      meta.remove();
+      await wait(0);
+      expect(requests.map(({text}) => text)).toEqual(['First story.', 'Second story.', 'Third story.']);
+      requests[2].resolve('세 번째 기사입니다.');
+      await wait(0);
+      expect(document.title).toBe('세 번째 기사입니다.');
+      requests[1].resolve('두 번째 기사입니다.');
+      requests[0].resolve('첫 기사입니다.');
+      await wait(0);
+      expect(document.title).toBe('세 번째 기사입니다.');
+      expect(requests).toHaveLength(3);
+      session.stop();
+      expect(document.title).toBe('Third story.');
+    } finally {
+      session.stop({notify: false});
+    }
+  });
+
+  it('does not restore a site-owned replacement with the same translated title', async () => {
+    const {session, requests} = await startWithPendingTitle();
+    try {
+      requests[0].resolve('첫 기사입니다.');
+      await wait(0);
+      expect(document.title).toBe('첫 기사입니다.');
+      const title = document.querySelector('title');
+      const replacement = title.cloneNode(true);
+      title.replaceWith(replacement);
+      session.stop();
+      expect(document.querySelector('title')).toBe(replacement);
+      expect(document.title).toBe('첫 기사입니다.');
+    } finally {
+      session.stop({notify: false});
+    }
+  });
+
+  it.each([30, 60])('bounds observer work for %i title updates with as many body records', async (count) => {
+    document.title = '새로운 제목입니다.';
+    document.body.innerHTML = Array.from({length: count}, (_, index) =>
+      `<p>This is the first story number ${index}.</p>`
+    ).join('');
+    const translate = vi.fn(async () => '이야기입니다.');
+    const session = new PageSession({
+      generation: 72,
+      document,
+      settings: {translatePageTitle: true},
+      provider: makeProvider({translate})
+    });
+    let visits = 0;
+    const mutations = [];
+    const observer = new MutationObserver((records) => mutations.push(...records));
+    vi.useFakeTimers();
+    let timers;
+    try {
+      await session.start();
+      await vi.advanceTimersByTimeAsync(500);
+      const records = session.renderer.records;
+      expect(records.size).toBe(count);
+      const values = records.values.bind(records);
+      vi.spyOn(records, 'values').mockImplementation(function* () {
+        for (const record of values()) {
+          visits += 1;
+          yield record;
+        }
+      });
+      translate.mockClear();
+      observer.observe(document.head, {subtree: true, childList: true, characterData: true});
+      timers = vi.spyOn(globalThis, 'setTimeout');
+      const collect = vi.spyOn(session, 'collectBlocks');
+      for (let index = 0; index < count; index += 1) {
+        const source = `This is the new story ${index}.`;
+        if (index >= count / 2) {
+          const replacement = document.createElement('title');
+          replacement.textContent = source;
+          document.querySelector('title').replaceWith(replacement);
+        } else {
+          document.title = source;
+        }
+        await vi.advanceTimersByTimeAsync(0);
+        expect(document.title).toBe('이야기입니다.');
+      }
+      await vi.advanceTimersByTimeAsync(500);
+      // One site write and one translation per update. No body work or timers.
+      expect({
+        requests: translate.mock.calls.length,
+        writes: mutations.length,
+        visits,
+        timers: timers.mock.calls.length,
+        collections: collect.mock.calls.length
+      }).toEqual({requests: count, writes: 2 * count, visits: 0, timers: 0, collections: 0});
+
+      // Teardown also removes the renderer's stylesheet from <head>.
+      mutations.length = 0;
+      const title = document.querySelector('title');
+      session.stop();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(document.title).toBe(`This is the new story ${count - 1}.`);
+      expect(mutations.filter(({target}) => target === title)).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      timers?.mockRestore();
+      observer.disconnect();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('does not translate a title after its content changes to Korean', async () => {
     document.documentElement.lang = 'ko-KR';
     document.title = 'Initial English title';

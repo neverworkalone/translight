@@ -92,10 +92,8 @@ export class PageSession {
     this.routeVisibilityOverflow = false;
     this.routeSettleTimers = new Set();
     this.routeDecisionWaiters = [];
-    this.originalTitle = null;
-    this.translatedTitle = null;
-    this.titleRequest = 0;
-    this.updatingTitle = false;
+    this.pendingTitle = null;
+    this.appliedTitle = null;
     this.providerReady = false;
     this.paused = false;
     this.running = false;
@@ -494,7 +492,6 @@ export class PageSession {
     const titleRoot = this.document.head ?? this.document.documentElement;
     if (!titleRoot || typeof MutationObserverClass !== 'function') return;
     this.titleObserver = new MutationObserverClass(() => {
-      if (this.updatingTitle) return;
       const routeChanged = this.onDomMutation?.();
       if (routeChanged || this.routeDecisionPending) {
         if (this.routeDecisionPending) {
@@ -651,6 +648,11 @@ export class PageSession {
       const mutationTarget = record.target?.nodeType === 1
         ? record.target
         : record.target?.parentElement;
+      // Title edits cannot disconnect body sources. Keep them out of body
+      // recovery even when a site replaces the entire <title> in <head>.
+      if (mutationTarget?.tagName === 'TITLE' && mutationTarget.parentElement === this.document.head) continue;
+      if (mutationTarget?.tagName === 'HEAD' && record.type === 'childList' &&
+          [...record.addedNodes, ...record.removedNodes].every((node) => node.tagName === 'TITLE')) continue;
       if (mutationTarget?.closest?.('[data-translight-generated="true"]')) continue;
       if (record.type === 'childList') {
         const hasRelevantAddedNodes = Array.from(record.addedNodes ?? [])
@@ -908,46 +910,45 @@ export class PageSession {
   }
 
   async translateTitle(signal, expectedRouteGeneration = this.routeGeneration) {
-    if (!this.isCurrent() ||
-        this.routeDecisionPending ||
+    if (!this.isCurrent() || this.routeDecisionPending ||
         expectedRouteGeneration !== this.routeGeneration ||
-        (!(this.settings.translatePageTitle || this.legacyTranslatePageTitle)) ||
-        !this.document.title?.trim()) return;
-    const currentTitle = this.document.title;
-    if (currentTitle === this.translatedTitle) return;
-    if (!isTranslatableTitle(this.document, this.settings.targetLanguage)) {
-      this.restoreTitle();
-      return;
-    }
-    if (currentTitle !== this.translatedTitle) this.originalTitle = currentTitle;
-    const request = ++this.titleRequest;
+        !(this.settings.translatePageTitle || this.legacyTranslatePageTitle)) return;
+    const source = this.document.title;
+    const element = source ? this.document.querySelector('title') : null;
+    if (this.appliedTitle?.element === element && this.appliedTitle.translated === source) return;
+    if (this.pendingTitle?.element === element && this.pendingTitle.source === source) return;
+
+    // A site edit supersedes both the old request and any right to restore.
+    this.pendingTitle = null;
+    this.appliedTitle = null;
+    if (!element || !isTranslatableTitle(this.document, this.settings.targetLanguage)) return;
+
+    const request = {element, source};
+    this.pendingTitle = request;
+    // The response can run before the observer delivers the site's edit.
+    const isCurrentRequest = () => this.pendingTitle === request && this.isCurrent() &&
+      !this.routeDecisionPending && expectedRouteGeneration === this.routeGeneration &&
+      this.document.title === source && this.document.querySelector('title') === element;
     try {
-      const translated = String(await this.provider.translate(this.originalTitle, {signal}) ?? '').trim();
-      if (!translated || !this.isCurrent() || this.routeDecisionPending ||
-          expectedRouteGeneration !== this.routeGeneration || request !== this.titleRequest) return;
-      this.updatingTitle = true;
+      const translated = String(await this.provider.translate(source, {signal}) ?? '').trim();
+      if (!translated || translated === source || !isCurrentRequest()) return;
       this.document.title = translated;
-      this.translatedTitle = translated;
+      this.appliedTitle = {element, source, translated: this.document.title};
     } catch (error) {
-      if (!isTranslationCancelled(error) && this.isCurrent() && !this.routeDecisionPending &&
-          expectedRouteGeneration === this.routeGeneration && request === this.titleRequest) {
-        this.firstError ??= error;
-      }
+      if (!isTranslationCancelled(error) && isCurrentRequest()) this.firstError ??= error;
     } finally {
-      if (request === this.titleRequest) this.updatingTitle = false;
+      if (this.pendingTitle === request) this.pendingTitle = null;
     }
   }
 
   restoreTitle() {
-    this.titleRequest += 1;
-    if (this.originalTitle == null) return;
-    if (this.document.title === this.translatedTitle || this.translatedTitle == null) {
-      this.updatingTitle = true;
-      this.document.title = this.originalTitle;
-      this.updatingTitle = false;
+    this.pendingTitle = null;
+    const applied = this.appliedTitle;
+    this.appliedTitle = null;
+    if (applied && this.document.title === applied.translated &&
+        this.document.querySelector('title') === applied.element) {
+      this.document.title = applied.source;
     }
-    this.originalTitle = null;
-    this.translatedTitle = null;
   }
 
   applySettings(settings) {
