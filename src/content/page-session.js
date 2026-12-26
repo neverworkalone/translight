@@ -46,6 +46,9 @@ function affectsSource(record, gridWrites) {
   const {target, attributeName, oldValue} = record;
   if (target.closest(GENERATED_NODE_SELECTOR)) return false;
   const current = target.getAttribute(attributeName);
+  // Chrome can report a null oldValue when removing an inline style set
+  // through CSSOM before observation. The source may just have been revealed.
+  if (attributeName === 'style' && oldValue === null && !current) return true;
   if (oldValue === current) return false;
   if (attributeName !== 'style') return true;
   const writes = gridWrites?.get(target);

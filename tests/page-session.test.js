@@ -1438,6 +1438,31 @@ describe('PageSession', () => {
     }
   });
 
+  it.each([null, ''])('rediscovers an unreported old style when Chrome now returns %j', async (current) => {
+    document.body.innerHTML = '<p>First story.</p>';
+    const source = document.querySelector('p');
+    source.style.cssText = 'position:absolute;width:1px;height:1px;overflow:hidden';
+    const session = new PageSession({
+      generation: 74, document, settings: {translatePageTitle: false}, provider: makeProvider()
+    });
+    vi.useFakeTimers();
+    // Chrome delivered null for the old style set via CSSOM before observation.
+    const oldValue = vi.spyOn(MutationRecord.prototype, 'oldValue', 'get').mockReturnValue(null);
+    try {
+      await session.start();
+      expect(session.watchOnly).toBe(true);
+      if (current === null) source.removeAttribute('style');
+      else source.setAttribute('style', current);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(document.querySelector('translight-translation')?.textContent).toBe('ko:First story.');
+      expect(session.translatedCount).toBe(1);
+    } finally {
+      oldValue.mockRestore();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('drops late results from the previous route and reuses the prepared provider', async () => {
     document.body.innerHTML = '<p id="old">Old route content.</p>';
     const resolvers = new Map();
