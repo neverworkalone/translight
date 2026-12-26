@@ -1408,6 +1408,36 @@ describe('PageSession', () => {
     }
   });
 
+  it('removes and restores visually hidden sources when inline clipping changes', async () => {
+    const hidden = 'position:absolute;width:1px;height:1px;overflow:hidden';
+    document.body.innerHTML = `<main lang="en"><p>First story.</p><p style="${hidden}">Second story.</p></main>`;
+    const [first, second] = document.querySelectorAll('p');
+    const translate = vi.fn(async (text) => text === 'First story.' ? '첫 기사' : '다음 기사');
+    const session = new PageSession({
+      generation: 74, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    const translations = () => [...document.querySelectorAll('translight-translation')].map((node) => node.textContent);
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      expect(translations()).toEqual(['첫 기사']);
+      const insert = vi.spyOn(session.renderer, 'insert');
+      first.style.cssText = hidden;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(translations()).toEqual([]);
+      first.removeAttribute('style');
+      second.style.overflow = 'visible';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(translations()).toEqual(['첫 기사', '다음 기사']);
+      expect(insert).toHaveBeenCalledTimes(2);
+      expect(translate).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('drops late results from the previous route and reuses the prepared provider', async () => {
     document.body.innerHTML = '<p id="old">Old route content.</p>';
     const resolvers = new Map();

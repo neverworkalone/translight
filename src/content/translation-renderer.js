@@ -694,12 +694,13 @@ function restoreGridStyle(style, property, snapshot) {
   else style.removeProperty(property);
 }
 
-function placeGridLayoutTranslation(element, translation) {
+function placeGridLayoutTranslation(element, translation, renderer) {
   const view = element.ownerDocument?.defaultView;
   const sourcePosition = view?.getComputedStyle?.(element)?.position;
   const inlinePosition = !sourcePosition || sourcePosition === 'static'
     ? applyGridStyle(element.style, 'position', 'relative')
     : null;
+  if (inlinePosition) renderer.rememberGridWrite(element, 'position');
 
   // Keep the source as the host's direct grid item. The generated label is an
   // absolutely positioned child, so it can be painted below the source
@@ -1200,7 +1201,7 @@ function placeCollapsedReviewTranslationBeforeCard(card, element, translation) {
   insertBeforeIfNeeded(insertionReference.parentNode, translation, insertionReference);
 }
 
-function insertAtSafeLocation(element, translation, mixedContent = false, sourceTextNodes) {
+function insertAtSafeLocation(renderer, element, translation, mixedContent = false, sourceTextNodes) {
   const stableListItem = getStableListItem(element);
   if (stableListItem) {
     insertBeforeIfNeeded(stableListItem.parentNode, translation, stableListItem.nextSibling);
@@ -1227,7 +1228,7 @@ function insertAtSafeLocation(element, translation, mixedContent = false, source
 
   if (isGridLayoutSource(element)) {
     if (shouldAnchorGridLayoutSource(element)) {
-      return placeGridLayoutTranslation(element, translation);
+      return placeGridLayoutTranslation(element, translation, renderer);
     }
     return placeGridLayoutExternalTranslation(element, translation);
   }
@@ -1490,7 +1491,11 @@ function cleanupGridLayoutPlacement(record, reservationParents) {
   if (record.placement.kind === GRID_LAYOUT_ANCHORED_PLACEMENT) {
     const parent = syncGridLayoutReservation(record, {defer: Boolean(reservationParents)});
     if (parent) reservationParents?.add(parent);
-    restoreGridStyle(element.style, 'position', record.placement.inlinePosition);
+    const {inlinePosition} = record.placement;
+    if (inlinePosition && matchesGridStyle(element.style, 'position', inlinePosition)) {
+      restoreGridStyle(element.style, 'position', inlinePosition);
+      record.renderer.rememberGridWrite(element, 'position');
+    }
   }
   restoreGridLayoutFallbackDisplay(record);
 }
@@ -1503,7 +1508,7 @@ function preserveGridLayoutFallbackDisplay(record) {
   const display = getDisplay(element);
   if (!display || display === 'none') return;
   placement.fallbackDisplay = applyGridStyle(element.style, 'display', display);
-  record.renderer.rememberDisplayWrite(element);
+  record.renderer.rememberGridWrite(element, 'display');
 }
 
 function restoreGridLayoutFallbackDisplay(record) {
@@ -1511,7 +1516,7 @@ function restoreGridLayoutFallbackDisplay(record) {
   if (!placement?.fallbackDisplay) return;
   if (matchesGridStyle(record.element.style, 'display', placement.fallbackDisplay)) {
     restoreGridStyle(record.element.style, 'display', placement.fallbackDisplay);
-    record.renderer.rememberDisplayWrite(record.element);
+    record.renderer.rememberGridWrite(record.element, 'display');
   }
   placement.fallbackDisplay = null;
 }
@@ -2029,10 +2034,11 @@ export class TranslationRenderer {
     const fallbackMode = record.fallbackMode;
     cleanupGridLayoutPlacement(record);
     record.placement = desiredKind === GRID_LAYOUT_ANCHORED_PLACEMENT
-      ? placeGridLayoutTranslation(record.element, record.translation)
+      ? placeGridLayoutTranslation(record.element, record.translation, this)
       : desiredKind === GRID_LAYOUT_EXTERNAL_PLACEMENT
         ? placeGridLayoutExternalTranslation(record.element, record.translation)
         : insertAtSafeLocation(
+          this,
           record.element,
           record.translation,
           record.mixedContent,
@@ -2228,7 +2234,7 @@ export class TranslationRenderer {
       element.removeAttribute(HIDDEN_ATTRIBUTE);
       if (owned) {
         restoreGridStyle(element.style, 'display', display);
-        this.rememberDisplayWrite(element);
+        this.rememberGridWrite(element, 'display');
       }
     };
     try {
@@ -2243,7 +2249,7 @@ export class TranslationRenderer {
         if (this.recordsByElement.get(element) !== record) continue;
         if (display) {
           element.style.setProperty('display', display.appliedValue, 'important');
-          this.rememberDisplayWrite(element);
+          this.rememberGridWrite(element, 'display');
         }
         element.setAttribute(HIDDEN_ATTRIBUTE, GENERATED_VALUE);
       }
@@ -2257,14 +2263,16 @@ export class TranslationRenderer {
     );
   }
 
-  rememberDisplayWrite(element) {
-    this.displayWrites ??= new WeakMap();
-    this.displayWrites.set(element, element.style.display);
+  rememberGridWrite(element, property) {
+    this.gridWrites ??= new WeakMap();
+    const writes = this.gridWrites.get(element) ?? {};
+    writes[property] = element.style[property];
+    this.gridWrites.set(element, writes);
   }
 
-  takeDisplayWrites() {
-    const writes = this.displayWrites;
-    this.displayWrites = null;
+  takeGridWrites() {
+    const writes = this.gridWrites;
+    this.gridWrites = null;
     return writes;
   }
 
@@ -2789,7 +2797,7 @@ export class TranslationRenderer {
         existing.tableLinked = nextTableGroup ? tableLinked : null;
         existing.placement = nextTableGroup
           ? {kind: TABLE_LINKED_PLACEMENT, group: nextTableGroup}
-          : insertAtSafeLocation(element, existing.translation, nextMixedContent);
+          : insertAtSafeLocation(this, element, existing.translation, nextMixedContent);
         if (nextTableGroup) nextTableGroup.records.set(sourceId, existing);
       } else {
         existing.tableLinked = nextTableGroup ? tableLinked : null;
@@ -2853,7 +2861,7 @@ export class TranslationRenderer {
     };
     record.placement = tableLinkedGroup
       ? {kind: TABLE_LINKED_PLACEMENT, group: tableLinkedGroup}
-      : insertAtSafeLocation(element, translation, mixedContent, sourceTextNodes);
+      : insertAtSafeLocation(this, element, translation, mixedContent, sourceTextNodes);
 
     element.setAttribute(SOURCE_ATTRIBUTE, sourceId);
     if (sourceHash) element.setAttribute(SOURCE_HASH_ATTRIBUTE, sourceHash);

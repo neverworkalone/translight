@@ -15,7 +15,8 @@ const MAX_ROUTE_VISIBILITY_CANDIDATES = 128;
 const BLOCK_SELECTOR = 'p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,div,section,td,th';
 const CANDIDATE_SELECTOR = `${BLOCK_SELECTOR},${SEGMENT_SELECTOR}`;
 const GENERATED_NODE_SELECTOR = '[data-translight-generated="true"]';
-const VISIBILITY_DECLARATIONS = /(?:^|;)\s*(display|visibility|opacity|all)\s*:\s*([^;]*)/gi;
+// Keep inline changes in sync with isHidden and its clipped, tiny box check.
+const VISIBILITY_DECLARATIONS = /(?:^|;)\s*(display|visibility|opacity|position|width|height|overflow(?:-x|-y)?|clip(?:-path)?|all)\s*:\s*([^;]*)/gi;
 const ROUTE_SETTLE_DELAYS = Object.freeze([100, 500]);
 let sessionSequence = 0;
 
@@ -30,23 +31,25 @@ function getView(document) {
   return document?.defaultView ?? globalThis.window;
 }
 
-function visibilityDeclarations(value, ignoreDisplay) {
+function visibilityDeclarations(value, style, writes) {
   let result = '';
   for (const [, name, property] of (value ?? '').matchAll(VISIBILITY_DECLARATIONS)) {
-    if (!ignoreDisplay || name.toLowerCase() !== 'display') result += `${name}:${property.trim()};`;
+    const key = name.toLowerCase();
+    if (writes && Object.hasOwn(writes, key) && style[key] === writes[key]) continue;
+    result += `${key}:${property.trim()};`;
   }
   return result;
 }
 
-function affectsSource(record, displayWrites) {
+function affectsSource(record, gridWrites) {
   if (record.type !== 'attributes') return true;
   const {target, attributeName, oldValue} = record;
   if (target.closest(GENERATED_NODE_SELECTOR)) return false;
   const current = target.getAttribute(attributeName);
   if (oldValue === current) return false;
   if (attributeName !== 'style') return true;
-  const ownDisplay = displayWrites?.get(target) === target.style?.display;
-  return visibilityDeclarations(oldValue, ownDisplay) !== visibilityDeclarations(current, ownDisplay);
+  const writes = gridWrites?.get(target);
+  return visibilityDeclarations(oldValue, target.style, writes) !== visibilityDeclarations(current, target.style, writes);
 }
 
 function getClosestBlock(node) {
@@ -479,8 +482,8 @@ export class PageSession {
     const observationRoot = this.document.documentElement ?? this.document;
     if (typeof MutationObserverClass === 'function' && observationRoot) {
       this.observer = new MutationObserverClass((records) => {
-        const displayWrites = this.renderer?.takeDisplayWrites();
-        const relevant = records.filter((record) => affectsSource(record, displayWrites));
+        const gridWrites = this.renderer?.takeGridWrites();
+        const relevant = records.filter((record) => affectsSource(record, gridWrites));
         if (relevant.length) this.handleMutations(relevant);
       });
       this.observer.observe(observationRoot, {
