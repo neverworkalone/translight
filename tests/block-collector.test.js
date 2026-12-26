@@ -1,12 +1,30 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   collectTranslationBlocks,
   hasVisibleBlockDescendant,
-  resetSourceSequence
+  resetSourceSequence,
+  SEGMENT_SELECTOR
 } from '../src/content/block-collector.js';
 import {hashSourceText} from '../src/content/translation-queue.js';
+import {TranslationRenderer} from '../src/content/translation-renderer.js';
+
+function renderSegments(blocks) {
+  expect(document.querySelector(SEGMENT_SELECTOR)).toBeNull();
+  for (const {element, segment} of blocks) {
+    expect(segment.items.every(({node}) => node.parentElement === element)).toBe(true);
+  }
+  const renderer = new TranslationRenderer({document, sessionId: 'collector-segments'});
+  onTestFinished(() => renderer.removeAll());
+  for (const block of blocks) renderer.insert({...block, translatedText: '번역'});
+
+  const segments = [...document.querySelectorAll(SEGMENT_SELECTOR)];
+  expect(segments.map((node) => node.getAttribute('data-translight-source-id')))
+    .toEqual(blocks.map(({sourceId}) => sourceId));
+  expect(segments.every((node, index) => node.parentElement === blocks[index].element)).toBe(true);
+  return segments;
+}
 
 describe('collectTranslationBlocks', () => {
   beforeEach(() => {
@@ -267,7 +285,7 @@ describe('collectTranslationBlocks', () => {
     `;
 
     const blocks = collectTranslationBlocks(document.body);
-    const source = blocks.find((block) => block.text === 'Somebody Else?')?.element;
+    const [source] = renderSegments(blocks.filter((block) => block.text === 'Somebody Else?'));
 
     expect(source?.matches('[data-translight-segment="true"]')).toBe(true);
     expect(source?.style.getPropertyValue('display')).toBe('contents');
@@ -475,6 +493,16 @@ describe('collectTranslationBlocks', () => {
     }
   });
 
+  it('reads changed active sources without marking pending hashes on the page', () => {
+    document.body.innerHTML = '<p lang="en" data-translight-source-id="active" ' +
+      'data-translight-source-hash="old">Updated paragraph.</p>';
+    const source = document.body.firstChild;
+    const original = source.outerHTML;
+    const blocks = collectTranslationBlocks(source);
+    expect(blocks.map(({sourceId, text}) => [sourceId, text])).toEqual([['active', 'Updated paragraph.']]);
+    expect(source.outerHTML).toBe(original);
+  });
+
   it('does not re-collect text that the renderer has replaced for presentation', () => {
     const onExcluded = vi.fn();
     document.body.innerHTML = `
@@ -555,7 +583,35 @@ describe('collectTranslationBlocks', () => {
       'We have been running since 2011 and are looking for new players for our upcoming league season.',
       'Get in touch with your Kakao ID or phone number.'
     ]);
-    expect(blocks.every(({element}) => element.parentElement === body)).toBe(true);
+    expect(renderSegments(blocks).every((segment) => segment.parentElement === body)).toBe(true);
+  });
+
+  it.each([
+    ['blank lines', '<div>First paragraph.\n\nSecond paragraph.</div>',
+      ['First paragraph.', 'Second paragraph.']],
+    ['skipped links', '<div lang="en"><a>First</a> <a>Second</a><br><br>This is a long paragraph that can be translated.</div>',
+      ['This is a long paragraph that can be translated.']]
+  ])('collects stable segments without changing the DOM for %s', (_label, markup, expectedTexts) => {
+    document.body.innerHTML = markup;
+    const root = document.body.firstElementChild;
+    const children = [...root.childNodes];
+    const observer = new MutationObserver(() => {});
+    observer.observe(root, {subtree: true, childList: true, characterData: true, attributes: true});
+
+    const blocks = collectTranslationBlocks(root);
+    const secondPass = collectTranslationBlocks(root);
+    const mutations = observer.takeRecords();
+    observer.disconnect();
+
+    expect(blocks.map(({text}) => text)).toEqual(expectedTexts);
+    expect(mutations).toHaveLength(0);
+    expect(root.childNodes).toHaveLength(children.length);
+    children.forEach((child, index) => expect(root.childNodes[index]).toBe(child));
+    const ids = blocks.map(({sourceId}) => sourceId);
+    expect(new Set(ids).size).toBe(blocks.length);
+    expect(secondPass.map(({sourceId}) => sourceId)).toEqual(ids);
+    expect(renderSegments(blocks).map((node) => node.textContent)).toEqual(expectedTexts);
+    expect(root.querySelector(`${SEGMENT_SELECTOR} a`)).toBeNull();
   });
 
   it('anchors mixed direct-text segments around nested blocks in document order', () => {
@@ -577,14 +633,12 @@ describe('collectTranslationBlocks', () => {
       'Nested block.',
       'Third paragraph.'
     ]);
-    expect(blocks.filter(({element}) => element.matches('[data-translight-segment="true"]')))
-      .toHaveLength(3);
-    expect(mixed.innerHTML).toContain(
-      '<h2>Section heading</h2><span data-translight-segment="true"'
-    );
-    expect(mixed.querySelector('p')?.previousElementSibling?.matches('[data-translight-segment="true"]'))
-      .toBe(true);
-    expect(mixed.lastElementChild?.matches('[data-translight-segment="true"]')).toBe(true);
+    const segments = renderSegments(blocks.filter(({segment}) => segment));
+    expect(segments).toHaveLength(3);
+    expect([...mixed.children].filter((child) => !child.matches('translight-translation'))).toEqual([
+      mixed.querySelector('h2'), segments[0], mixed.querySelector('div'),
+      segments[1], mixed.querySelector('p'), segments[2]
+    ]);
   });
 
   it('splits direct text paragraphs separated by double line breaks', () => {
@@ -602,10 +656,10 @@ describe('collectTranslationBlocks', () => {
       'First paragraph with a link.',
       'Second paragraph with an inline label.'
     ]);
-    expect(blocks.every(({element}) => element.parentElement === guide)).toBe(true);
-    expect(guide.querySelectorAll('[data-translight-segment="true"]')).toHaveLength(2);
     expect(collectTranslationBlocks(document.body).map((block) => block.sourceId))
       .toEqual(blocks.map((block) => block.sourceId));
+    expect(renderSegments(blocks).every((segment) => segment.parentElement === guide)).toBe(true);
+    expect(guide.querySelectorAll(SEGMENT_SELECTOR)).toHaveLength(2);
   });
 
   it('splits Booking property paragraphs across inline labels', () => {
@@ -630,9 +684,7 @@ describe('collectTranslationBlocks', () => {
       'Comfortable Accommodations: Rooms feature air-conditioning, balconies with sea or city views, private bathrooms, and modern amenities such as tea and coffee makers, hairdryers, and free toiletries. Family rooms and sofa beds cater to all travelers.',
       'Dining Experience: The on-site restaurant offers American cuisine with vegetarian and gluten-free options. Breakfast includes local specialties, warm dishes, and fresh fruits. A pool bar and coffee shop provide additional dining options.'
     ]);
-    expect(blocks.every(({element}) => element.matches('[data-translight-segment="true"]')))
-      .toBe(true);
-    expect(blocks.every(({element}) => element.parentElement === description)).toBe(true);
+    expect(renderSegments(blocks).every((segment) => segment.parentElement === description)).toBe(true);
     expect(description.querySelectorAll('[data-translight-segment="true"]')).toHaveLength(4);
   });
 
@@ -652,8 +704,7 @@ describe('collectTranslationBlocks', () => {
     expect(blocks.map((block) => block.text)).toEqual(expectedTexts);
     expect(secondPass.map((block) => block.text)).toEqual(expectedTexts);
     expect(new Set(blocks.map((block) => block.text)).size).toBe(expectedTexts.length);
-    expect(blocks.every(({element}) => element.matches('[data-translight-segment="true"]')))
-      .toBe(true);
+    renderSegments(blocks);
   });
 
   it('keeps surrounding text across sibling inline newline containers', () => {
@@ -673,8 +724,17 @@ describe('collectTranslationBlocks', () => {
 
     expect(blocks.map((block) => block.text)).toEqual(expectedTexts);
     expect(new Set(blocks.map((block) => block.text)).size).toBe(expectedTexts.length);
-    expect(blocks.every(({element}) => element.matches('[data-translight-segment="true"]')))
-      .toBe(true);
+    renderSegments(blocks);
+  });
+
+  it('keeps a split Text and residual controls when a custom element prevents inline grouping', () => {
+    document.body.innerHTML = '<p lang="en">First paragraph.\n\nSecond paragraph.<custom-action>Book now</custom-action></p>';
+    const source = document.body.firstChild;
+    const control = source.lastChild;
+    const blocks = collectTranslationBlocks(source);
+    expect(blocks.map(({text}) => text)).toEqual(['First paragraph.', 'Second paragraph.', 'Book now']);
+    expect(source.lastChild).toBe(control);
+    expect(renderSegments(blocks)[2].firstChild).toBe(control);
   });
 
   it('keeps surrounding text when a nested text node is split directly', () => {
@@ -690,8 +750,7 @@ describe('collectTranslationBlocks', () => {
     const blocks = collectTranslationBlocks(description);
 
     expect(blocks.map((block) => block.text)).toEqual(expectedTexts);
-    expect(blocks.every(({element}) => element.matches('[data-translight-segment="true"]')))
-      .toBe(true);
+    renderSegments(blocks);
   });
 
   it('keeps inline labels and trailing text around a partially split nested text node', () => {
@@ -708,8 +767,7 @@ describe('collectTranslationBlocks', () => {
 
     expect(blocks.map((block) => block.text)).toEqual(expectedTexts);
     expect(new Set(blocks.map((block) => block.text)).size).toBe(expectedTexts.length);
-    expect(blocks.every(({element}) => element.matches('[data-translight-segment="true"]')))
-      .toBe(true);
+    renderSegments(blocks);
   });
 
   it('does not create nested segments when ancestor and descendant text both contain breaks', () => {
@@ -725,7 +783,7 @@ describe('collectTranslationBlocks', () => {
     ];
     const blocks = collectTranslationBlocks(description);
     const secondPass = collectTranslationBlocks(description);
-    const segments = Array.from(description.querySelectorAll('[data-translight-segment="true"]'));
+    const segments = renderSegments(blocks);
 
     expect(blocks.map((block) => block.text)).toEqual(expectedTexts);
     expect(secondPass.map((block) => block.text)).toEqual(expectedTexts);
@@ -747,7 +805,7 @@ describe('collectTranslationBlocks', () => {
     ];
     const blocks = collectTranslationBlocks(description);
     const secondPass = collectTranslationBlocks(description);
-    const segments = Array.from(description.querySelectorAll('[data-translight-segment="true"]'));
+    const segments = renderSegments(blocks);
 
     expect(blocks.map((block) => block.text)).toEqual(expectedTexts);
     expect(secondPass.map((block) => block.text)).toEqual(expectedTexts);
@@ -925,13 +983,7 @@ describe('collectTranslationBlocks', () => {
       'Second paragraph.',
       'Third paragraph.'
     ]);
-    expect(blocks.every(({element}) => element.matches('[data-translight-segment="true"]')))
-      .toBe(true);
-
-    for (const block of blocks) {
-      block.element.setAttribute('data-translight-source-id', block.sourceId);
-      block.element.setAttribute('data-translight-source-hash', block.sourceHash);
-    }
+    renderSegments(blocks);
     expect(collectTranslationBlocks(expanded, {isActiveSource: () => true})).toEqual([]);
   });
 
@@ -951,9 +1003,7 @@ describe('collectTranslationBlocks', () => {
       'Second review paragraph has enough English text to translate as well.',
       'Third review paragraph remains separate from the others.'
     ]);
-    expect(blocks.every(({element}) => element.matches('[data-translight-segment="true"]')))
-      .toBe(true);
-    expect(blocks.every(({element}) => element.parentElement === formatted)).toBe(true);
+    expect(renderSegments(blocks).every((segment) => segment.parentElement === formatted)).toBe(true);
     expect(formatted.querySelectorAll('[data-translight-segment="true"]')).toHaveLength(3);
   });
 
@@ -981,8 +1031,7 @@ describe('collectTranslationBlocks', () => {
       'Second quoted paragraph has enough English text to translate.',
       'Final review paragraph has enough English text to translate.'
     ]);
-    expect(blocks.filter(({element}) => element.matches('[data-translight-segment="true"]')))
-      .toHaveLength(4);
+    expect(renderSegments(blocks.filter(({segment}) => segment))).toHaveLength(4);
     expect(blocks.some(({text}) => text.includes('First review paragraph') && text.includes('Final review paragraph')))
       .toBe(false);
   });
@@ -1054,8 +1103,7 @@ describe('collectTranslationBlocks', () => {
       'Fourth review paragraph has enough English text.',
       'Concluding review text has enough English words.'
     ]);
-    expect(blocks.every(({element}) => element.matches('[data-translight-segment="true"]')))
-      .toBe(true);
+    renderSegments(blocks);
     expect(secondPass.map((block) => block.text)).toEqual(blocks.map((block) => block.text));
   });
 
@@ -1074,8 +1122,7 @@ describe('collectTranslationBlocks', () => {
       'Concluding inner text has enough English words.',
       'Concluding outer text has enough English words.'
     ]);
-    expect(blocks.every(({element}) => element.matches('[data-translight-segment="true"]')))
-      .toBe(true);
+    renderSegments(blocks);
     expect(secondPass.map((block) => block.text)).toEqual(blocks.map((block) => block.text));
   });
 
@@ -1106,7 +1153,7 @@ describe('collectTranslationBlocks', () => {
       'First cell paragraph.',
       'Second cell paragraph.'
     ]);
-    expect(blocks.every(({element}) => element.parentElement === cell)).toBe(true);
+    expect(renderSegments(blocks).every((segment) => segment.parentElement === cell)).toBe(true);
   });
 
   it('filters localized UI blocks while keeping English content under a Korean root', () => {

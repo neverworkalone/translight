@@ -24,12 +24,10 @@ const NAVIGATION_SELECTOR = [
 const PSNPROFILES_SHELL_SELECTOR = '#header,#banner';
 const PSNPROFILES_HEADER_NAV_SELECTOR = '#header .navigation';
 const PSNPROFILES_GUIDE_INFO_SELECTOR = '#banner .guide-info';
-const PSNPROFILES_TOC_ITEM_SELECTOR = '.tableofcontents li';
 const LINK_RATIO_LIMIT = 0.65;
-const DOUBLE_LINE_BREAK_PATTERN = /\r?\n[ \t\f]*(?:\r?\n)+/;
+const DOUBLE_LINE_BREAK_PATTERN = /\r?\n[ \t\f]*(?:\r?\n)+/g;
 const SOURCE_ID_ATTRIBUTE = 'data-translight-source-id';
 const SOURCE_HASH_ATTRIBUTE = 'data-translight-source-hash';
-const PENDING_SOURCE_HASH_ATTRIBUTE = 'data-translight-pending-source-hash';
 const PRESENTATION_HASH_ATTRIBUTE = 'data-translight-presentation-hash';
 export const SEGMENT_ATTRIBUTE = 'data-translight-segment';
 export const SEGMENT_ID_ATTRIBUTE = 'data-translight-segment-id';
@@ -50,6 +48,8 @@ const PHRASING_TAGS = new Set([
 ]);
 
 let sourceSequence = 0;
+let textSplits = new WeakMap();
+let segmentIds = new WeakMap();
 let activeVisibilityCache = null;
 
 function isElement(node) {
@@ -140,10 +140,6 @@ export function isHidden(element, {includeAncestors = true} = {}) {
   return hidden;
 }
 
-function invalidateVisibilityCache() {
-  if (activeVisibilityCache) activeVisibilityCache = new WeakMap();
-}
-
 function textFromNode(node, root) {
   if (node.nodeType === 3) return node.nodeValue ?? '';
   if (!isElement(node)) return '';
@@ -187,7 +183,7 @@ function isDirectContentLink(element, link) {
   // links in the same direct-content scope as the text being classified.
   let current = link?.parentElement;
   while (current && current !== element) {
-    if (current.matches?.(BLOCK_SELECTOR)) return false;
+    if (current.matches?.(CANDIDATE_SELECTOR)) return false;
     current = current.parentElement;
   }
   return current === element;
@@ -210,6 +206,10 @@ function isNavigationLike(element, text, {directContentOnly = false} = {}) {
   if (element.matches('td,th')) return false;
   const links = Array.from(element.querySelectorAll('a'))
     .filter((link) => !directContentOnly || isDirectContentLink(element, link));
+  return hasNavigationLinkRatio(links, text);
+}
+
+function hasNavigationLinkRatio(links, text) {
   if (links.length < 2 || text.length === 0) return false;
   const linkText = links
     .map((link) => normalizeSourceText(textFromNode(link, link)))
@@ -256,487 +256,254 @@ function isPhrasingContent(nodes) {
   });
 }
 
-function textFromNodes(nodes, root) {
-  return Array.from(nodes ?? [], (node) => textFromNode(node, root)).join('');
-}
-
-function isNestedBlockNode(node) {
-  if (!isElement(node)) return false;
-  return node.matches?.(`${BLOCK_SELECTOR},${SEGMENT_SELECTOR}`) ||
-    Boolean(node.querySelector?.(`${BLOCK_SELECTOR},${SEGMENT_SELECTOR}`));
-}
-
-function splitNodesAtDoubleBreaks(nodes) {
-  const ranges = [];
-  let segmentStart = 0;
-
-  for (let index = 0; index < nodes.length;) {
-    if (!isBreak(nodes[index])) {
-      index += 1;
-      continue;
-    }
-
-    let cursor = index;
-    let breakCount = 0;
-    while (cursor < nodes.length) {
-      if (isBreak(nodes[cursor])) {
-        breakCount += 1;
-        cursor += 1;
-        continue;
-      }
-      if (isWhitespaceText(nodes[cursor])) {
-        cursor += 1;
-        continue;
-      }
-      break;
-    }
-
-    if (breakCount < 2) {
-      index += 1;
-      continue;
-    }
-
-    ranges.push({nodes: nodes.slice(segmentStart, index)});
-    segmentStart = cursor;
-    index = cursor;
-  }
-
-  ranges.push({nodes: nodes.slice(segmentStart)});
-  return ranges.filter(({nodes}) => nodes.length && isPhrasingContent(nodes));
-}
-
-function createSegmentWrapper(element) {
-  const wrapper = element.ownerDocument.createElement('span');
-  wrapper.setAttribute(SEGMENT_ATTRIBUTE, 'true');
-  wrapper.setAttribute(SEGMENT_ID_ATTRIBUTE, `source-${++sourceSequence}`);
-  // PSNProfiles uses spans for trophy icons and constrains every span inside
-  // its table of contents to a 14px absolute box. The generated source
-  // wrapper is only a segmentation boundary, so let the original link keep
-  // the list item's layout while retaining the wrapper for bookkeeping.
-  if (element.closest?.(PSNPROFILES_TOC_ITEM_SELECTOR)) {
-    wrapper.style.setProperty('display', 'contents', 'important');
-  }
-  return wrapper;
-}
-
-function getDoubleLineBreakParts(value) {
-  const separatorPattern = new RegExp(DOUBLE_LINE_BREAK_PATTERN.source, 'g');
+// A Text can contribute to several requests. Keep a single set of cuts and
+// share it across those requests, including when results arrive out of order.
+function textParts(node) {
+  const value = node.nodeValue;
+  const cached = textSplits.get(node);
+  if (cached?.value === value) return cached;
   const parts = [];
-  let cursor = 0;
-  let match;
-  while ((match = separatorPattern.exec(value))) {
-    parts.push({text: value.slice(cursor, match.index), separator: match[0]});
-    cursor = separatorPattern.lastIndex;
+  let offset = 0;
+  for (const match of value.matchAll(DOUBLE_LINE_BREAK_PATTERN)) {
+    if (offset < match.index) parts.push({start: offset, text: value.slice(offset, match.index)});
+    parts.push({start: match.index, text: match[0], separator: true});
+    offset = match.index + match[0].length;
   }
-  parts.push({text: value.slice(cursor), separator: ''});
-  return parts;
-}
-
-function getNestedNewlineContainers(node, root, containers = []) {
-  if (!isElement(node)) return containers;
-  if (node !== root && (
-    isExcluded(node) ||
-    node.matches(GENERATED_SELECTOR) ||
-    node.matches(SEGMENT_SELECTOR) ||
-    isHidden(node)
-  )) return containers;
-
-  const textNodes = [];
-  for (const child of Array.from(node.childNodes ?? [])) {
-    if (child.nodeType === 3) {
-      if (DOUBLE_LINE_BREAK_PATTERN.test(child.nodeValue ?? '')) textNodes.push(child);
-      continue;
-    }
-    getNestedNewlineContainers(child, root, containers);
+  if (!offset) {
+    if (cached) textSplits.delete(node);
+    return null;
   }
-  if (textNodes.length) containers.push({container: node, textNodes});
-  return containers;
+  if (offset < value.length) parts.push({start: offset, text: value.slice(offset)});
+  const split = {node, value, parts};
+  textSplits.set(node, split);
+  return split;
 }
 
-function splitTextNodeAtDoubleLineBreaks(textNode, targetLanguage) {
-  const parent = textNode.parentElement;
-  if (!parent) return [];
-
-  const value = textNode.nodeValue ?? '';
-  const parts = getDoubleLineBreakParts(value);
-
-  const translatableParts = parts.filter(({text}) => {
-    const normalized = normalizeSourceText(text);
-    return normalized.length >= 2 && isTranslatableBlock(parent, normalized, targetLanguage);
-  });
-  if (translatableParts.length < 2) return [];
-
-  const fragment = textNode.ownerDocument.createDocumentFragment();
-  const wrappers = [];
-  for (const {text, separator} of parts) {
-    const normalized = normalizeSourceText(text);
-    if (normalized.length >= 2 && isTranslatableBlock(parent, normalized, targetLanguage)) {
-      const wrapper = createSegmentWrapper(parent);
-      wrapper.appendChild(textNode.ownerDocument.createTextNode(text));
-      fragment.appendChild(wrapper);
-      wrappers.push(wrapper);
-    } else if (text) {
-      fragment.appendChild(textNode.ownerDocument.createTextNode(text));
-    }
-    if (separator) fragment.appendChild(textNode.ownerDocument.createTextNode(separator));
+// Equal text can occur more than once in one parent. Conversely, a site
+// may replace just one link with an identical label while a request is in
+// flight. Only share a queue reservation for the very same range.
+function segmentSourceId({items, before, after}) {
+  const first = items[0];
+  const key = first.split?.parts[first.index] ?? first.node;
+  const last = segmentIds.get(key);
+  const sameItem = (a, b) => a.node === b.node && a.split === b.split &&
+    a.index === b.index && a.doubleBreak === b.doubleBreak;
+  if (last && sameItem(last.before, before) && sameItem(last.after, after) &&
+      last.items.length === items.length && items.every((item, i) => sameItem(item, last.items[i]))) {
+    return last.sourceId;
   }
-  textNode.parentNode.replaceChild(fragment, textNode);
-  invalidateVisibilityCache();
-  return wrappers;
+  const sourceId = `source-${++sourceSequence}`;
+  segmentIds.set(key, {sourceId, items, before, after});
+  return sourceId;
 }
 
-function textFromPhrasingItems(items, root) {
-  return items.map(({node, text}) => text == null ? textFromNode(node, root) : text).join('');
+function segmentText(element, items) {
+  return normalizeSourceText(items.map(({node, split, index}) =>
+    split ? split.parts[index].text : textFromNode(node, element)
+  ).join(''));
 }
 
-function isPhrasingItems(items) {
-  return isPhrasingContent(items.map(({node}) => node));
+function isLinkGroup(items, text) {
+  const links = [];
+  for (const {node} of items) {
+    if (!isElement(node)) continue;
+    if (node.matches('a')) links.push(node);
+    links.push(...node.querySelectorAll('a'));
+  }
+  return hasNavigationLinkRatio(links, text);
 }
 
-function splitPhrasingContainerAtDoubleBreaks(container, targetLanguage) {
-  if (
-    isExcluded(container) ||
-    isGenerated(container) ||
-    isHidden(container) ||
-    container.matches(SEGMENT_SELECTOR) ||
-    container.closest(SEGMENT_SELECTOR)
-  ) return [];
-  const childNodes = Array.from(container.childNodes ?? []);
-  const ranges = [];
-  const textPartsByNode = new Map();
-  let current = [];
-  let hasBlockBoundary = false;
-  const flush = () => {
-    if (current.length && isPhrasingItems(current)) ranges.push({items: current});
-    current = [];
-  };
+// A custom inline control can make the entire run unsuitable for a span.
+// Keep the old fallback: split a Text with its own paragraphs independently
+// and leave the surrounding runs as separate residual sources.
+function phrasingRanges(runs, splits, element, targetLanguage) {
+  const ranges = runs.filter((items) => isPhrasingContent(items.map(({node}) => node)));
+  if (ranges.length >= 2 || ranges.length === runs.length) return ranges;
 
-  for (let index = 0; index < childNodes.length;) {
-    const node = childNodes[index];
-    if (isNestedBlockNode(node)) {
-      flush();
-      hasBlockBoundary = true;
-      index += 1;
-      continue;
-    }
-
-    if (isBreak(node)) {
-      let cursor = index;
-      let breakCount = 0;
-      while (cursor < childNodes.length) {
-        if (isBreak(childNodes[cursor])) {
-          breakCount += 1;
-          cursor += 1;
-          continue;
-        }
-        if (isWhitespaceText(childNodes[cursor])) {
-          cursor += 1;
-          continue;
-        }
-        break;
+  const standalone = new Set();
+  for (const split of splits.values()) {
+    const eligible = split.parts.filter(({text, separator}) =>
+      !separator && isTranslatableBlock(element, normalizeSourceText(text), targetLanguage)
+    );
+    if (eligible.length >= 2) standalone.add(split);
+  }
+  if (!standalone.size) return ranges;
+  const result = [];
+  for (const items of runs) {
+    let residual = [];
+    for (const item of items) {
+      if (standalone.has(item.split)) {
+        if (residual.length) result.push(residual);
+        result.push([item]);
+        residual = [];
+      } else {
+        residual.push(item);
       }
-      if (breakCount >= 2) {
-        flush();
-        index = cursor;
+    }
+    if (residual.length) result.push(residual);
+  }
+  return result;
+}
+
+// Visit inline containers from the inside out. A planned child range is
+// already a boundary for its parent, just like a nested paragraph. No marker
+// or temporary wrapper is needed to keep the ranges disjoint.
+function collectSegments(root, targetLanguage) {
+  if (root.closest(SEGMENT_SELECTOR)) return [];
+  const segments = [];
+  const visit = (element) => {
+    const children = Array.from(element.childNodes);
+    const boundaries = new Set();
+    const initialCount = segments.length;
+    let nestedNewline = false;
+    for (const node of children) {
+      if (!isElement(node)) continue;
+      if (node.matches(CANDIDATE_SELECTOR)) {
+        boundaries.add(node);
         continue;
       }
-      current.push({node});
-      index += 1;
-      continue;
+      if (!node.firstChild || node.matches(GENERATED_SELECTOR) || isExcluded(node) || isHidden(node)) continue;
+      const child = visit(node);
+      if (child.boundary) boundaries.add(node);
+      nestedNewline ||= child.newline;
     }
 
-    if (node.nodeType === 3) {
-      const parts = getDoubleLineBreakParts(node.nodeValue ?? '');
-      if (parts.length > 1) {
-        const textParts = [];
-        textPartsByNode.set(node, textParts);
-        for (const {text, separator} of parts) {
-          if (text) {
-            const item = {node, text};
-            current.push(item);
-            textParts.push(item);
-          }
-          if (separator) flush();
+    const hasSegments = segments.length > initialCount;
+    const runs = [];
+    const splits = new Map();
+    const breakEdges = new Set();
+    let items = [];
+    let newline = false;
+    let br = false;
+    const flush = () => {
+      if (items.length) runs.push(items);
+      items = [];
+    };
+
+    for (let i = 0; i < children.length; i++) {
+      const node = children[i];
+      if (boundaries.has(node) || node.matches?.(GENERATED_SELECTOR) ||
+          (hasSegments && isElement(node) && (isExcluded(node) || isHidden(node)))) {
+        flush();
+        continue;
+      }
+      if (isBreak(node)) {
+        br = true;
+        let end = i + 1;
+        let count = 1;
+        while (end < children.length) {
+          if (isBreak(children[end])) count++;
+          else if (!isWhitespaceText(children[end])) break;
+          end++;
         }
+        if (count > 1) {
+          breakEdges.add(node);
+          breakEdges.add(children[end - 1]);
+          flush();
+          i = end - 1;
+          continue;
+        }
+      }
+      const split = node.nodeType === 3 && textParts(node);
+      if (split) {
+        splits.set(node, split);
+        newline = true;
+        split.parts.forEach(({separator}, index) => {
+          if (separator) flush();
+          else items.push({node, split, index});
+        });
       } else {
-        current.push({node});
+        items.push({node});
       }
-      index += 1;
-      continue;
     }
+    flush();
 
-    current.push({node});
-    index += 1;
-  }
-  flush();
-
-  if (!ranges.length || (!hasBlockBoundary && ranges.length < 2)) return [];
-
-  const translatableRanges = ranges.filter(({items}) => {
-    const text = normalizeSourceText(textFromPhrasingItems(items, container));
-    return text.length >= 2 && isTranslatableBlock(container, text, targetLanguage);
-  });
-  if (!translatableRanges.length) return [];
-
-  for (const [textNode, textParts] of textPartsByNode) {
-    if (!textNode.parentNode) continue;
-    const fragment = textNode.ownerDocument.createDocumentFragment();
-    let textPartIndex = 0;
-    for (const {text, separator} of getDoubleLineBreakParts(textNode.nodeValue ?? '')) {
-      if (text) {
-        const replacement = textNode.ownerDocument.createTextNode(text);
-        textParts[textPartIndex++].replacement = replacement;
-        fragment.appendChild(replacement);
+    const ranges = phrasingRanges(runs, splits, element, targetLanguage);
+    // A nested newline in a YouTube description must not turn unrelated
+    // chapter links into paragraphs when there is no residual prose.
+    const residual = hasSegments && (!nestedNewline || ranges.some((range) => range.some(({node}) =>
+      node.nodeType === 3 ? !isWhitespaceText(node) : isElement(node) && !node.querySelector('a')
+    )));
+    const splitHere = (br || newline)
+      ? ranges.length >= 2 || boundaries.size > 0
+      : element === root && !hasSegments && boundaries.size > 0 && ranges.length >= 2;
+    if (splitHere || residual) {
+      const boundary = (item, step) => {
+        const index = item.index + step;
+        if (item.split && index >= 0 && index < item.split.parts.length) {
+          return {node: item.node, split: item.split, index};
+        }
+        const node = siteSibling(item.node, step < 0 ? 'previousSibling' : 'nextSibling');
+        return {node, split: splits.get(node), index: step < 0 ? -1 : 0, doubleBreak: breakEdges.has(node)};
+      };
+      for (const items of ranges) {
+        const text = segmentText(element, items);
+        if (text.length < 2 || !isTranslatableBlock(element, text, targetLanguage)) continue;
+        const segment = {items, before: boundary(items[0], -1), after: boundary(items.at(-1), 1)};
+        segments.push({element, text, segment});
       }
-      if (separator) fragment.appendChild(textNode.ownerDocument.createTextNode(separator));
     }
-    textNode.parentNode.replaceChild(fragment, textNode);
-  }
 
-  const wrappers = [];
-  for (const {items} of [...translatableRanges].reverse()) {
-    const nodes = items
-      .map((item) => item.replacement ?? item.node)
-      .filter((node) => node?.parentNode);
-    const firstNode = nodes[0];
-    if (!firstNode?.parentNode) continue;
-    const wrapper = createSegmentWrapper(container);
-    container.insertBefore(wrapper, firstNode);
-    for (const node of nodes) wrapper.appendChild(node);
-    wrappers.unshift(wrapper);
-  }
-  invalidateVisibilityCache();
-  return wrappers;
-}
-
-function getResidualElementsAndBoundaryNodes(element, processedContainers) {
-  const residualElements = [element];
-  const seenResidualElements = new Set(residualElements);
-  const boundaryNodesByElement = new Map([[element, new Set()]]);
-
-  const addBoundary = (residualElement, boundaryNode) => {
-    if (!boundaryNodesByElement.has(residualElement)) {
-      boundaryNodesByElement.set(residualElement, new Set());
-    }
-    boundaryNodesByElement.get(residualElement).add(boundaryNode);
+    return {
+      boundary: boundaries.size > 0 || segments.length > initialCount,
+      newline: nestedNewline || (newline && segments.length > initialCount)
+    };
   };
-
-  for (const container of processedContainers) {
-    if (container === element) {
-      for (const node of Array.from(element.childNodes ?? [])) addBoundary(element, node);
-      continue;
-    }
-
-    const path = [];
-    let current = container;
-    while (current && current !== element) {
-      path.push(current);
-      current = current.parentElement;
-    }
-    if (current !== element) continue;
-
-    for (let index = 0; index < path.length; index += 1) {
-      const boundaryNode = path[index];
-      const residualElement = path[index + 1] ?? element;
-      if (!seenResidualElements.has(residualElement)) {
-        seenResidualElements.add(residualElement);
-        residualElements.push(residualElement);
-        boundaryNodesByElement.set(residualElement, new Set());
-      }
-      addBoundary(residualElement, boundaryNode);
-    }
-  }
-
-  return {residualElements, boundaryNodesByElement};
+  visit(root);
+  return segments;
 }
 
-function splitUnsegmentedDirectChildrenIntoSegments(
-  element,
-  processedContainers,
-  targetLanguage,
-  {boundaryNodes = new Set()} = {}
-) {
-  if (!processedContainers.length) return [];
+function siteSibling(node, direction) {
+  let sibling = node[direction];
+  while (sibling?.matches?.(GENERATED_SELECTOR)) sibling = sibling[direction];
+  return sibling;
+}
 
-  const ranges = [];
-  let current = [];
-  const flush = () => {
-    if (current.length) ranges.push(current);
-    current = [];
-  };
-
-  for (const node of Array.from(element.childNodes ?? [])) {
-    if (boundaryNodes.has(node)) {
-      flush();
-      continue;
+function matchesBoundary({node, split, index, doubleBreak}, part, direction) {
+  if (split && !split.nodes && node === part) return true;
+  const edge = split?.nodes?.at(index) ?? node;
+  const sibling = siteSibling(part, direction);
+  if (sibling !== edge) {
+    return Boolean(sibling?.matches?.(SEGMENT_SELECTOR) && sibling.contains(edge));
+  }
+  if (doubleBreak) {
+    // The nearer br can survive even when the site removed the other one.
+    let count = 0;
+    for (let current = edge; current; current = current[direction]) {
+      if (isBreak(current)) count++;
+      else if (!isWhitespaceText(current)) break;
+      if (count === 2) return true;
     }
-    if (node.nodeType === 1 && (
-      node.matches?.(SEGMENT_SELECTOR) ||
-      isNestedBlockNode(node) ||
-      isExcluded(node) ||
-      isGenerated(node) ||
-      isHidden(node)
-    )) {
-      flush();
-      continue;
-    }
-    current.push(node);
+    return false;
   }
-  flush();
-
-  const wrappers = [];
-  for (const nodes of [...ranges].reverse()) {
-    const text = normalizeSourceText(textFromNodes(nodes, element));
-    if (text.length < 2 || !isTranslatableBlock(element, text, targetLanguage)) continue;
-
-    const wrapper = createSegmentWrapper(element);
-    element.insertBefore(wrapper, nodes[0]);
-    for (const node of nodes) wrapper.appendChild(node);
-    wrappers.unshift(wrapper);
-  }
-  if (wrappers.length) invalidateVisibilityCache();
-  return wrappers;
+  return !split || edge.nodeValue === (split.nodes ? split.parts.at(index).text : split.value);
 }
 
-function hasUnsegmentedDirectText(element, boundaryNodes) {
-  return Array.from(element.childNodes ?? []).some((node) => {
-    if (boundaryNodes.has(node)) return false;
-    if (node.nodeType === 3) return Boolean((node.nodeValue ?? '').trim());
-    return isElement(node) && !node.querySelector('a') && !isNestedBlockNode(node);
-  });
+// Once a range is displayed its wrapper occupies the original range.
+// Only paragraph separators determine whether siblings need regrouping.
+export function hasCurrentSegmentBreaks(wrapper, {before, after}) {
+  const isBreakEdge = (edge) => edge.doubleBreak || edge.split?.parts.at(edge.index)?.separator;
+  return (!isBreakEdge(before) || matchesBoundary(before, wrapper, 'previousSibling')) &&
+    (!isBreakEdge(after) || matchesBoundary(after, wrapper, 'nextSibling'));
 }
 
-function splitResidualElementsIntoSegments(
-  element,
-  processedContainers,
-  targetLanguage,
-  {requireDirectText = false} = {}
-) {
-  const {residualElements, boundaryNodesByElement} =
-    getResidualElementsAndBoundaryNodes(element, processedContainers);
-  const wrappers = [];
-  for (const residualElement of residualElements) {
-    const boundaryNodes = boundaryNodesByElement.get(residualElement) ?? new Set();
-    if (requireDirectText && !hasUnsegmentedDirectText(residualElement, boundaryNodes)) {
-      continue;
-    }
-    wrappers.push(...splitUnsegmentedDirectChildrenIntoSegments(
-      residualElement,
-      processedContainers,
-      targetLanguage,
-      {boundaryNodes}
-    ));
+export function isCurrentSegment({element, segment, text}, targetLanguage) {
+  if (!element.isConnected || isGenerated(element) || isHidden(element) || isExcluded(element) ||
+      element.closest(SEGMENT_SELECTOR) || !isTranslatableBlock(element, text, targetLanguage) ||
+      element.closest(NAVIGATION_SELECTOR)) return false;
+
+  const {items, before, after} = segment;
+  const current = [];
+  for (const item of items) {
+    const {node, split, index} = item;
+    const part = split?.nodes?.[index] ?? node;
+    if (part.parentNode !== element || (current.length && current.at(-1).node.nextSibling !== part)) return false;
+    if (split && !split.nodes && node.nodeValue !== split.value) return false;
+    current.push(split?.nodes ? {node: part} : item);
   }
-  return wrappers;
-}
-
-function splitNestedBreaksIntoSegments(element, targetLanguage) {
-  const containers = [];
-  const seenContainers = new Set();
-  for (const breakNode of element.querySelectorAll('br')) {
-    const container = breakNode.parentElement;
-    if (!container || seenContainers.has(container)) continue;
-    seenContainers.add(container);
-    containers.push(container);
-  }
-  const wrappers = [];
-  const processedContainers = [];
-  for (const container of containers) {
-    if (container.closest(SEGMENT_SELECTOR)) continue;
-    const containerWrappers = splitPhrasingContainerAtDoubleBreaks(container, targetLanguage);
-    if (!containerWrappers.length) continue;
-    processedContainers.push(container);
-    wrappers.push(...containerWrappers);
-  }
-
-  wrappers.push(...splitResidualElementsIntoSegments(
-    element,
-    processedContainers,
-    targetLanguage
-  ));
-  return wrappers;
-}
-
-function splitNestedNewlineTextIntoSegments(element, targetLanguage) {
-  const wrappers = [];
-  const processedContainers = [];
-  for (const {container, textNodes} of getNestedNewlineContainers(element, element)) {
-    const containerWrappers = splitPhrasingContainerAtDoubleBreaks(container, targetLanguage);
-    if (containerWrappers.length) {
-      processedContainers.push(container);
-      wrappers.push(...containerWrappers);
-      continue;
-    }
-
-    const textNodeWrappers = textNodes.flatMap((textNode) =>
-      textNode.parentNode ? splitTextNodeAtDoubleLineBreaks(textNode, targetLanguage) : []
-    );
-    if (!textNodeWrappers.length) continue;
-    processedContainers.push(container);
-    wrappers.push(...textNodeWrappers);
-    wrappers.push(...splitUnsegmentedDirectChildrenIntoSegments(
-      container,
-      textNodeWrappers,
-      targetLanguage,
-      {boundaryNodes: new Set(textNodeWrappers)}
-    ));
-  }
-  if (!wrappers.length) return splitNestedBreaksIntoSegments(element, targetLanguage);
-
-  // A newline split can begin inside an inline control tree. Only expand
-  // ancestors that also contain direct residual prose so unrelated inline
-  // siblings (such as chapter links) stay outside the new segment scope.
-  wrappers.push(...splitResidualElementsIntoSegments(
-    element,
-    processedContainers,
-    targetLanguage,
-    {requireDirectText: true}
-  ));
-  return wrappers;
-}
-
-function directContentRanges(element) {
-  const ranges = [];
-  let current = [];
-  const flush = () => {
-    ranges.push(...splitNodesAtDoubleBreaks(current));
-    current = [];
-  };
-
-  for (const node of Array.from(element.childNodes ?? [])) {
-    if (isNestedBlockNode(node)) {
-      flush();
-      continue;
-    }
-    current.push(node);
-  }
-  flush();
-  return ranges;
-}
-
-function splitDirectTextIntoSegments(element, targetLanguage, {hasNestedBlocks = false} = {}) {
-  if (!isElement(element) || element.matches(SEGMENT_SELECTOR)) return [];
-
-  const ranges = directContentRanges(element);
-  if (ranges.length < 2) return splitNestedNewlineTextIntoSegments(element, targetLanguage);
-
-  const translatableRanges = ranges.filter(({nodes}) => {
-    const text = normalizeSourceText(textFromNodes(nodes, element));
-    return text.length >= 2 && isTranslatableBlock(element, text, targetLanguage);
-  });
-  if (!translatableRanges.length) return splitNestedNewlineTextIntoSegments(element, targetLanguage);
-
-  const wrappers = [];
-  for (const {nodes} of [...translatableRanges].reverse()) {
-    const firstNode = nodes[0];
-    if (!firstNode?.parentNode) continue;
-    const wrapper = createSegmentWrapper(element);
-    element.insertBefore(wrapper, firstNode);
-    for (const node of nodes) wrapper.appendChild(node);
-    wrappers.unshift(wrapper);
-  }
-  if (wrappers.length) invalidateVisibilityCache();
-  return wrappers;
+  if (!matchesBoundary(before, current[0].node, 'previousSibling') ||
+      !matchesBoundary(after, current.at(-1).node, 'nextSibling')) return false;
+  return segmentText(element, current) === text && !isLinkGroup(current, text);
 }
 
 function getCandidates(root, {isPsnProfilesDocument = isPsnProfilesPage(root.ownerDocument ?? root)} = {}) {
@@ -855,17 +622,9 @@ function hasNonSegmentBlockDescendant(element, candidateSet, descendantIndex) {
   );
 }
 
-function markPendingSource(element, sourceHash) {
+function hasSourceChanged(element, sourceHash) {
   const current = element.getAttribute(SOURCE_HASH_ATTRIBUTE);
-  if (!current) return false;
-  const pending = element.getAttribute(PENDING_SOURCE_HASH_ATTRIBUTE);
-  if (current === sourceHash) {
-    // The source can revert while a newer translation is still in flight.
-    if (pending) element.removeAttribute(PENDING_SOURCE_HASH_ATTRIBUTE);
-    return false;
-  }
-  if (pending !== sourceHash) element.setAttribute(PENDING_SOURCE_HASH_ATTRIBUTE, sourceHash);
-  return true;
+  return current && current !== sourceHash;
 }
 
 export function collectTranslationBlocks(
@@ -898,7 +657,7 @@ export function collectTranslationBlocks(
     return hash && (isCurrentPresentation?.(element) ?? hash === hashSourceText(text));
   };
 
-  const processCandidate = (element, {allowSegmentation = splitSegments} = {}) => {
+  const processCandidate = (element) => {
     if (!isElement(element)) return;
     if (isGenerated(element)) return;
     const markedSourceId = element.getAttribute(SOURCE_ID_ATTRIBUTE);
@@ -965,7 +724,10 @@ export function collectTranslationBlocks(
         }
 
         const itemSourceHash = hashSourceText(itemText);
-        if (itemIsExistingSource && !markPendingSource(item, itemSourceHash)) continue;
+        if (itemIsExistingSource && !hasSourceChanged(item, itemSourceHash)) {
+          onCurrentSource?.(item);
+          continue;
+        }
 
         linkedBlocks.push({
           element: item,
@@ -985,8 +747,6 @@ export function collectTranslationBlocks(
     const indexedDescendants = candidateDescendantIndex.get(element);
     const hasSegmentDescendant = indexedDescendants?.hasSegmentDescendant ??
       Boolean(element.querySelector(SEGMENT_SELECTOR));
-    if (!isExistingSource && hasSegmentDescendant &&
-        !hasNonSegmentBlockDescendant(element, candidateSet, candidateDescendantIndex)) return;
     const hasNestedBlocks = hasBlockDescendant(element, candidateSet, candidateDescendantIndex);
     const directText = hasNestedBlocks ? normalizeSourceText(directTextFromNode(element, element)) : '';
     if (hasNestedBlocks && !directText) return;
@@ -996,15 +756,28 @@ export function collectTranslationBlocks(
       onCurrentSource?.(element);
       return;
     }
-    const segmentationText = hasNestedBlocks ? directText : text;
     const navigationOptions = hasNestedBlocks ? {directContentOnly: true} : undefined;
-    if (allowSegmentation && segmentationText && !isNavigationLike(element, segmentationText, navigationOptions)) {
-      const segments = splitDirectTextIntoSegments(element, targetLanguage, {hasNestedBlocks});
+    if (splitSegments && text && !isNavigationLike(element, text, navigationOptions)) {
+      const segments = collectSegments(element, targetLanguage);
       if (segments.length) {
-        for (const segment of segments) processCandidate(segment, {allowSegmentation: false});
+        excludeExisting();
+        for (const block of segments) {
+          if (isLinkGroup(block.segment.items, block.text)) continue;
+          blocks.push({
+            ...block,
+            sourceId: segmentSourceId(block.segment),
+            sourceHash: hashSourceText(block.text),
+            mixedContent: false
+          });
+        }
         return;
       }
     }
+    // Already displayed ranges are independent candidates. Revisit exposed
+    // pieces (a site can edit one while its sibling is visible), but never
+    // aggregate the leftover text into a second translation of the parent.
+    if (!isExistingSource && hasSegmentDescendant &&
+        !hasNonSegmentBlockDescendant(element, candidateSet, candidateDescendantIndex)) return;
     if (text.length < 2 || !hasLettersOrNumbers(text) || isNavigationLike(element, text, navigationOptions)) {
       excludeExisting();
       return;
@@ -1014,7 +787,7 @@ export function collectTranslationBlocks(
       return;
     }
     const sourceHash = hashSourceText(text);
-    if (isExistingSource && !markPendingSource(element, sourceHash)) {
+    if (isExistingSource && !hasSourceChanged(element, sourceHash)) {
       onCurrentSource?.(element);
       return;
     }
@@ -1033,7 +806,12 @@ export function collectTranslationBlocks(
     for (const element of candidates) processCandidate(element);
 
     sortedBlocks = blocks.sort((left, right) => {
-      const position = left.element.compareDocumentPosition?.(right.element) ?? 0;
+      const first = left.segment?.items[0];
+      const second = right.segment?.items[0];
+      const a = first?.node ?? left.element;
+      const b = second?.node ?? right.element;
+      if (a === b) return (first?.index ?? 0) - (second?.index ?? 0);
+      const position = a.compareDocumentPosition?.(b) ?? 0;
       if (position & 4) return -1;
       if (position & 2) return 1;
       return 0;
@@ -1046,4 +824,6 @@ export function collectTranslationBlocks(
 
 export function resetSourceSequence() {
   sourceSequence = 0;
+  segmentIds = new WeakMap();
+  textSplits = new WeakMap();
 }

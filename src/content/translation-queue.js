@@ -17,9 +17,23 @@ function viewportSize(document, viewport) {
   return {height: Math.max(height, 1), width: Math.max(width, 1)};
 }
 
+function segmentRect({element, segment}) {
+  const range = element.ownerDocument.createRange();
+  if (!range.getBoundingClientRect) return element.getBoundingClientRect();
+  const first = segment.items[0];
+  const last = segment.items.at(-1);
+  if (first.split && !first.split.nodes) range.setStart(first.node, first.split.parts[first.index].start);
+  else range.setStartBefore(first.split?.nodes?.[first.index] ?? first.node);
+  if (last.split && !last.split.nodes) {
+    const {start, text} = last.split.parts[last.index];
+    range.setEnd(last.node, start + text.length);
+  } else range.setEndAfter(last.split?.nodes?.[last.index] ?? last.node);
+  return range.getBoundingClientRect();
+}
+
 function rectFor(block) {
   try {
-    const rect = block?.element?.getBoundingClientRect?.();
+    const rect = block?.segment ? segmentRect(block) : block?.element?.getBoundingClientRect?.();
     if (!rect) return null;
     return {
       top: numeric(rect.top),
@@ -76,6 +90,7 @@ export function prioritizeBlocks(blocks, options = {}) {
 }
 
 function sourceVersion(block) {
+  if (block.segment) return blockKey(block);
   return `${block.routeGeneration ?? 0}\u0000${block.text}`;
 }
 

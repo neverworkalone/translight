@@ -1880,6 +1880,293 @@ describe('PageSession', () => {
     expect(statuses.at(-1)?.status).toBe('ERROR');
   });
 
+  it.each([
+    'First paragraph.\n\nSecond paragraph.',
+    '<a>First</a> <a>Second</a><br><br>This is a long paragraph that can be translated.'
+  ])('restores the exact source nodes after translating %s', async (html) => {
+    document.body.innerHTML = `<div lang="en">${html}</div>`;
+    const source = document.body.firstChild;
+    const nodes = [...source.childNodes];
+    const session = new PageSession({
+      generation: 76, document, settings: {translatePageTitle: false}, provider: makeProvider()
+    });
+    try {
+      await session.start();
+      expect(source.querySelectorAll('translight-translation')).toHaveLength(nodes.length === 1 ? 2 : 1);
+    } finally {
+      session.stop();
+    }
+    expect(source.innerHTML).toBe(html);
+    expect(source.childNodes).toHaveLength(nodes.length);
+    nodes.forEach((node, index) => expect(source.childNodes[index]).toBe(node));
+  });
+
+  it.each(Object.values(TRANSLATION_MODES))('keeps equal and out-of-order segments distinct in %s', async (translationMode) => {
+    document.body.innerHTML = '<p lang="en">First paragraph.\n\nSecond paragraph.\n\nFirst paragraph.</p>';
+    const source = document.body.firstChild;
+    const original = source.firstChild;
+    const first = Promise.withResolvers();
+    const translate = vi.fn(async (text) => text === 'First paragraph.' ? first.promise : '두 번째 문단');
+    const session = new PageSession({
+      generation: 76, document, settings: {translationMode, translatePageTitle: false},
+      provider: makeProvider({translate})
+    });
+    vi.useFakeTimers();
+    try {
+      const run = session.start();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(source.querySelectorAll(SEGMENT_SELECTOR)).toHaveLength(1);
+      first.resolve('첫 번째 문단');
+      await run;
+      await vi.advanceTimersByTimeAsync(500);
+      const wrappers = [...source.querySelectorAll(SEGMENT_SELECTOR)];
+      const labels = [...source.querySelectorAll('translight-translation')];
+      const visible = translationMode === TRANSLATION_MODES.ORIGINAL_TRANSLATION ? labels : wrappers;
+      expect(visible.map((node) => node.textContent)).toEqual(['첫 번째 문단', '두 번째 문단', '첫 번째 문단']);
+      expect(new Set(wrappers.map((node) => node.dataset.translightSourceId)).size).toBe(3);
+      expect(labels).toHaveLength(translationMode === TRANSLATION_MODES.TRANSLATION_ONLY ? 0 : 3);
+      expect(translate).toHaveBeenCalledTimes(2);
+      expect(session.translatedCount).toBe(3);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop();
+      vi.useRealTimers();
+    }
+    expect(source.childNodes).toHaveLength(1);
+    expect(source.firstChild).toBe(original);
+    expect(original.data).toBe('First paragraph.\n\nSecond paragraph.\n\nFirst paragraph.');
+  });
+
+  it('drops stale ranges and collects the new text while the old batch is in flight', async () => {
+    document.body.innerHTML = '<p lang="en">First paragraph.\n\nSecond paragraph.</p>';
+    const source = document.body.firstChild;
+    const original = source.firstChild;
+    const late = Promise.withResolvers();
+    const session = new PageSession({
+      generation: 76, document, settings: {translatePageTitle: false},
+      provider: makeProvider({translate: async (text) =>
+        text === 'Updated paragraph.' ? '새 번역' : late.promise})
+    });
+    vi.useFakeTimers();
+    try {
+      const run = session.start();
+      await vi.advanceTimersByTimeAsync(1);
+      original.data = 'First paragraph.\n\nUpdated paragraph.';
+      await vi.advanceTimersByTimeAsync(120);
+      expect(source.firstChild).toBe(original);
+      late.resolve('이전 번역');
+      await run;
+      await vi.advanceTimersByTimeAsync(500);
+      expect([...source.querySelectorAll('translight-translation')].map((node) => node.textContent))
+        .toEqual(['이전 번역', '새 번역']);
+      expect(session.translatedCount).toBe(2);
+      const [first, second] = source.querySelectorAll(SEGMENT_SELECTOR);
+      first.firstChild.data = 'Latest revision.';
+      const link = document.createElement('a');
+      link.textContent = 'Details';
+      second.append(link);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(source.querySelectorAll(SEGMENT_SELECTOR)).toHaveLength(2);
+      session.stop();
+      expect(source.textContent).toBe('Latest revision.\n\nUpdated paragraph.Details');
+      expect(source.lastChild).toBe(link);
+      expect(source.firstChild).toBe(original);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('discards both pending ranges if a double break becomes a single break', async () => {
+    document.body.innerHTML = '<p lang="en">First paragraph.<br><br>Second paragraph.</p>';
+    const source = document.body.firstChild;
+    const late = Promise.withResolvers();
+    const translate = vi.fn(async (text) => text === 'First paragraph. Second paragraph.' ? '통합 번역' : late.promise);
+    const session = new PageSession({
+      generation: 76, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    vi.useFakeTimers();
+    try {
+      const run = session.start();
+      await vi.advanceTimersByTimeAsync(1);
+      source.querySelector('br').remove();
+      late.resolve('분리 번역');
+      await run;
+      expect(source.querySelector(SEGMENT_SELECTOR)).toBeNull();
+      await vi.advanceTimersByTimeAsync(500);
+      expect([...document.querySelectorAll('translight-translation')].map((node) => node.textContent))
+        .toEqual(['통합 번역']);
+    } finally {
+      session.stop();
+      vi.useRealTimers();
+    }
+    expect(source.innerHTML).toBe('First paragraph.<br>Second paragraph.');
+  });
+
+  it('revalidates inline nodes even when the replacement has identical text', async () => {
+    document.body.innerHTML = '<p lang="en">First <a>link</a>.\n\nSecond paragraph.</p>';
+    const source = document.body.firstChild;
+    const late = Promise.withResolvers();
+    const translate = vi.fn(async () => late.promise);
+    const session = new PageSession({
+      generation: 76, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    vi.useFakeTimers();
+    try {
+      const run = session.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const old = source.querySelector('a');
+      const link = old.cloneNode(true);
+      old.replaceWith(link);
+      await vi.advanceTimersByTimeAsync(120);
+      late.resolve('번역');
+      await run;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(source.querySelectorAll('translight-translation')).toHaveLength(2);
+      expect(source.querySelector(SEGMENT_SELECTOR).querySelector('a')).toBe(link);
+      expect(translate).toHaveBeenCalledTimes(2);
+      session.stop();
+      expect(old.isConnected).toBe(false);
+      expect(source.querySelector('a')).toBe(link);
+      expect(source.innerHTML).toBe('First <a>link</a>.\n\nSecond paragraph.');
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('rolls back a rejected wrapper when site CSS hides the new span', async () => {
+    document.body.innerHTML = '<style>p > span { display: none }</style><p lang="en">First paragraph.\n\nSecond paragraph.</p>';
+    const source = document.querySelector('p');
+    const original = source.firstChild;
+    const session = new PageSession({
+      generation: 76, document, settings: {translatePageTitle: false}, provider: makeProvider()
+    });
+    try {
+      await session.start();
+      expect(session.translatedCount).toBe(0);
+      expect(source.childNodes).toHaveLength(1);
+      expect(source.firstChild).toBe(original);
+      expect(original.data).toBe('First paragraph.\n\nSecond paragraph.');
+    } finally {
+      session.stop();
+    }
+  });
+
+  it.each([
+    ['\n\n', '\n', 0],
+    ['<br><br>', '<br>', 150]
+  ])('recollects the whole paragraph when a partially displayed %j boundary collapses',
+    async (separator, remaining, delay) => {
+      document.body.innerHTML = `<p>First paragraph.${separator}Second paragraph.</p>`;
+      const source = document.body.firstChild;
+      const original = source.firstChild;
+      const late = Promise.withResolvers();
+      const translate = vi.fn(async (text) => {
+        if (text === 'Second paragraph.') return late.promise;
+        return text === 'First paragraph.' ? '첫 번역' : '통합 번역';
+      });
+      const session = new PageSession({
+        generation: 76, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+      });
+      vi.useFakeTimers();
+      try {
+        const run = session.start();
+        await vi.advanceTimersByTimeAsync(10);
+        expect(source.querySelector('translight-translation').textContent).toBe('첫 번역');
+        expect(source.querySelectorAll(SEGMENT_SELECTOR)).toHaveLength(1);
+        if (remaining === '\n') source.lastChild.previousSibling.data = remaining;
+        else source.querySelector('br').remove();
+        await vi.advanceTimersByTimeAsync(delay);
+        late.resolve('오래된 번역');
+        await run;
+        await vi.advanceTimersByTimeAsync(500);
+        expect(translate.mock.calls.map(([text]) => text)).toEqual([
+          'First paragraph.', 'Second paragraph.', 'First paragraph. Second paragraph.'
+        ]);
+        expect([...document.querySelectorAll('translight-translation')].map((node) => node.textContent))
+          .toEqual(['통합 번역']);
+        expect(source.querySelector(SEGMENT_SELECTOR)).toBeNull();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        session.stop();
+        vi.useRealTimers();
+      }
+      expect(source.innerHTML).toBe(`First paragraph.${remaining}Second paragraph.`);
+      expect(source.firstChild).toBe(original);
+      expect(source.childNodes).toHaveLength(remaining === '\n' ? 1 : 3);
+    });
+
+  it('recollects a pending piece edited after its sibling has already appeared', async () => {
+    document.body.innerHTML = '<p lang="en">First paragraph.\n\nSecond paragraph.</p>';
+    const source = document.body.firstChild;
+    const original = source.firstChild;
+    const late = Promise.withResolvers();
+    const translate = vi.fn(async (text) => text === 'Second paragraph.' ? late.promise : '번역 ' + text);
+    const session = new PageSession({
+      generation: 76, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    vi.useFakeTimers();
+    try {
+      const run = session.start();
+      await vi.advanceTimersByTimeAsync(10);
+      const first = source.querySelector(SEGMENT_SELECTOR);
+      expect(first.textContent).toBe('First paragraph.');
+      source.lastChild.data = 'Edited paragraph.';
+      await vi.advanceTimersByTimeAsync(150);
+      late.resolve('오래된 번역');
+      await run;
+      await vi.advanceTimersByTimeAsync(500);
+      expect([...source.querySelectorAll('translight-translation')].map((node) => node.textContent))
+        .toEqual(['번역 First paragraph.', '번역 Edited paragraph.']);
+      expect(source.querySelector(SEGMENT_SELECTOR)).toBe(first);
+      expect(translate).toHaveBeenCalledTimes(3);
+      session.stop();
+      expect(source.childNodes).toHaveLength(1);
+      expect(source.firstChild).toBe(original);
+      expect(original.data).toBe('First paragraph.\n\nEdited paragraph.');
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases a partially displayed split before continuing on another route', async () => {
+    document.body.innerHTML = '<p lang="en">First paragraph.\n\nSecond paragraph.</p>';
+    const source = document.body.firstChild;
+    const original = source.firstChild;
+    const late = Promise.withResolvers();
+    const session = new PageSession({
+      generation: 76, document, settings: {translatePageTitle: false},
+      provider: makeProvider({translate: async (text) => text.startsWith('Second') ? late.promise : '번역'})
+    });
+    vi.useFakeTimers();
+    try {
+      const run = session.start();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(source.querySelectorAll('translight-translation')).toHaveLength(1);
+      session.beginRouteChange({routeGeneration: 1});
+      expect(source.childNodes).toHaveLength(1);
+      expect(source.firstChild).toBe(original);
+      original.data = 'New first paragraph.\n\nNew second paragraph.';
+      session.applyRouteDecision({routeGeneration: 1, continueTranslation: true});
+      late.resolve('이전 경로');
+      await run;
+      await vi.advanceTimersByTimeAsync(700);
+      expect([...source.querySelectorAll('translight-translation')].map((node) => node.textContent))
+        .toEqual(['번역', '번역']);
+      session.stop();
+      expect(source.childNodes).toHaveLength(1);
+      expect(source.firstChild).toBe(original);
+      expect(original.data).toBe('New first paragraph.\n\nNew second paragraph.');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('restores uncommitted mixed-content segments after cancellation', async () => {
     document.body.innerHTML = '<div id="guide">First paragraph.<div><br></div>Second paragraph.</div>';
     const original = document.body.innerHTML;
@@ -1899,7 +2186,8 @@ describe('PageSession', () => {
 
     const run = session.start();
     await started;
-    expect(document.querySelectorAll('[data-translight-segment="true"]')).toHaveLength(2);
+    expect(document.body.innerHTML).toBe(original);
+    expect(document.querySelector(SEGMENT_SELECTOR)).toBeNull();
 
     session.stop({notify: false});
     resolvers.forEach((resolve) => resolve('Late translation'));
@@ -1909,26 +2197,43 @@ describe('PageSession', () => {
     expect(document.querySelector('[data-translight-segment="true"]')).toBeNull();
   });
 
-  it('restores a failed segment together with successful siblings', async () => {
-    document.body.innerHTML = '<div id="guide">First paragraph.<div><br></div>Second paragraph.</div>';
-    const original = document.body.innerHTML;
-    const session = new PageSession({
-      generation: 17,
-      document,
-      provider: makeProvider({
-        translate: async (text) => {
-          if (text.includes('First')) return '첫 번째 번역';
-          throw new Error('one segment failed');
-        }
-      })
+  it.each(['<div><br></div>', '\n\n'])('restores and retries a failed segment across %j', async (separator) => {
+    document.body.innerHTML = `<div id="guide">First paragraph.${separator}Second paragraph.</div>`;
+    const guide = document.querySelector('#guide');
+    const original = guide.innerHTML;
+    const nodes = [...guide.childNodes];
+    let fail = true;
+    const translate = vi.fn(async (text) => {
+      if (text.includes('First')) return '첫 번째 번역';
+      if (fail) throw new Error('one segment failed');
+      return '두 번째 번역';
     });
-
-    await session.start();
-
-    expect(document.querySelectorAll('translight-translation')).toHaveLength(1);
-    expect(document.querySelectorAll('[data-translight-segment="true"]')).toHaveLength(2);
-    session.stop({notify: false});
-    expect(document.body.innerHTML).toBe(original);
+    const session = new PageSession({
+      generation: 17, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    const restored = () => {
+      expect(guide.innerHTML).toBe(original);
+      expect(guide.childNodes).toHaveLength(nodes.length);
+      nodes.forEach((node, index) => expect(guide.childNodes[index]).toBe(node));
+    };
+    try {
+      await session.start();
+      expect(guide.querySelectorAll('translight-translation')).toHaveLength(1);
+      expect(guide.querySelectorAll(SEGMENT_SELECTOR)).toHaveLength(1);
+      expect(guide.querySelector(SEGMENT_SELECTOR).textContent).toBe('First paragraph.');
+      expect(guide.lastChild.textContent).toBe('Second paragraph.');
+      session.stop({notify: false});
+      restored();
+      fail = false;
+      await session.start();
+      expect([...guide.querySelectorAll('translight-translation')].map((node) => node.textContent))
+        .toEqual(['첫 번째 번역', '두 번째 번역']);
+      expect(guide.querySelectorAll(SEGMENT_SELECTOR)).toHaveLength(2);
+      expect(translate).toHaveBeenCalledTimes(3);
+    } finally {
+      session.stop({notify: false});
+    }
+    restored();
   });
 
   it('removes generated nodes and styles when translation fails', async () => {
@@ -3623,6 +3928,34 @@ describe('PageSession', () => {
     }
   });
 
+  it('prioritizes visible ranges within one Text while displaying them in document order', async () => {
+    document.body.innerHTML = '<p lang="en">Distant paragraph.\n\nVisible paragraph.</p>';
+    const source = document.body.firstChild;
+    const create = document.createRange.bind(document);
+    const range = vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const result = create();
+      result.getBoundingClientRect = () => {
+        const top = result.toString() === 'Visible paragraph.' ? 20 : 2200;
+        return {top, bottom: top + 20, left: 0, right: 100};
+      };
+      return result;
+    });
+    const translate = vi.fn(async (text) => '번역 ' + text);
+    const session = new PageSession({
+      generation: 76, document, concurrency: 1, settings: {translatePageTitle: false},
+      provider: makeProvider({translate})
+    });
+    try {
+      await session.start();
+      expect(translate.mock.calls.map(([text]) => text)).toEqual(['Visible paragraph.', 'Distant paragraph.']);
+      expect([...source.querySelectorAll('translight-translation')].map((node) => node.textContent))
+        .toEqual(['번역 Distant paragraph.', '번역 Visible paragraph.']);
+    } finally {
+      range.mockRestore();
+      session.stop();
+    }
+  });
+
   it('starts with visible blocks, then adjacent blocks, then document-order blocks', async () => {
     document.title = '';
     document.body.innerHTML = `
@@ -3643,5 +3976,98 @@ describe('PageSession', () => {
     await session.start();
     expect(calls.slice(0, 3)).toEqual(['Visible block', 'Adjacent block', 'Far block']);
     session.stop();
+  });
+});
+
+describe('Segment processing costs', () => {
+  it.each([false, true])('bounds observed display and teardown work (collapse=%s)', async (collapse) => {
+    const measure = async (count) => {
+      const ids = Array.from({length: count / 2}, (_, index) => index + 100);
+      document.body.innerHTML = '<main lang="en"><p>' +
+        ids.map((id) => `English paragraph ${id}.`).join('\n\n') + '</p><p>' +
+        ids.map((id) => `<b>Review ${id}</b> from a guest.`).join('<br><br>') + '</p></main>';
+      const main = document.querySelector('main');
+      const original = main.firstChild.firstChild;
+      const size = main.textContent.length;
+      const records = [];
+      const observer = new MutationObserver((batch) => records.push(...batch));
+      let beforeResponse;
+      const translate = vi.fn(async () => {
+        beforeResponse ??= records.length + observer.takeRecords().length;
+        return '검증을 위한 문장입니다.';
+      });
+      const session = new PageSession({
+        generation: 76, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+      });
+      const work = {visits: 0, characters: 0, moves: 0, writes: 0};
+      // Charge live child lists at read time and text reads by their full length.
+      const track = (prototype, key, metric) => {
+        const {get} = Object.getOwnPropertyDescriptor(prototype, key);
+        vi.spyOn(prototype, key, 'get').mockImplementation(function () {
+          const value = get.call(this);
+          work[metric] += value?.nodeType ? 1 : value?.length ?? 0;
+          return value;
+        });
+      };
+      vi.useFakeTimers();
+      try {
+        for (const key of ['childNodes', 'firstChild', 'nextSibling', 'previousSibling']) {
+          track(Node.prototype, key, 'visits');
+        }
+        track(Node.prototype, 'nodeValue', 'characters');
+        track(Node.prototype, 'textContent', 'characters');
+        track(CharacterData.prototype, 'data', 'characters');
+        const timers = vi.spyOn(globalThis, 'setTimeout');
+        observer.observe(main, {subtree: true, childList: true, attributes: true, characterData: true});
+        await session.start();
+        await vi.advanceTimersByTimeAsync(500);
+        const displayed = main.querySelectorAll('translight-translation').length;
+        if (collapse) {
+          // Measure the edit batch separately. One delivery invalidates both
+          // complete groups, even though it contains many separator changes.
+          records.length = 0;
+          timers.mockClear();
+          for (const key of Object.keys(work)) work[key] = 0;
+          for (const part of main.firstChild.childNodes) {
+            if (part.nodeType === 3) part.data = '\n';
+          }
+          const breaks = main.lastChild.querySelectorAll('br');
+          for (let i = 0; i < breaks.length; i += 2) breaks[i].remove();
+          await vi.advanceTimersByTimeAsync(500);
+          expect(main.querySelectorAll(SEGMENT_SELECTOR)).toHaveLength(0);
+          expect(main.querySelectorAll('translight-translation')).toHaveLength(2);
+        }
+        session.stop();
+        records.push(...observer.takeRecords());
+        const removed = new Set();
+        for (const {type, addedNodes, removedNodes} of records) {
+          work.writes += type === 'childList' ? addedNodes.length + removedNodes.length : 1;
+          for (const node of removedNodes) removed.add(node);
+          for (const node of addedNodes) if (removed.delete(node)) work.moves += 1;
+        }
+        expect(translate).toHaveBeenCalledTimes(count + (collapse ? 2 : 0));
+        expect(displayed).toBe(count);
+        expect(timers.mock.calls.length).toBeLessThanOrEqual(2);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        observer.disconnect();
+        vi.restoreAllMocks();
+        session.stop({notify: false});
+        vi.useRealTimers();
+      }
+      expect.soft(beforeResponse).toBe(0);
+      expect.soft(main.firstChild.firstChild).toBe(original);
+      expect(work.visits).toBeLessThanOrEqual(32 * count);
+      expect(work.characters).toBeLessThanOrEqual(12 * size);
+      expect(work.moves).toBeLessThanOrEqual(4 * count);
+      expect(work.writes).toBeLessThanOrEqual(40 * count);
+      return work;
+    };
+
+    const small = await measure(24);
+    const large = await measure(48);
+    for (const key of Object.keys(small)) {
+      expect(large[key], key).toBeLessThanOrEqual(small[key] * 2.1);
+    }
   });
 });
