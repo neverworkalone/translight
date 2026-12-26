@@ -2344,7 +2344,8 @@ describe('PageSession', () => {
       const neighbor = renderer.getRecordForElement(stable).translation;
       const only = translationMode === TRANSLATION_MODES.TRANSLATION_ONLY;
       const fallback = korean === '글';
-      const before = fallback && translationMode === TRANSLATION_MODES.TRANSLATION_ORIGINAL;
+      const neighborFirst = translationMode === TRANSLATION_MODES.TRANSLATION_ORIGINAL;
+      const before = fallback && neighborFirst;
       const visiblePair = (element, label, reversed = false) =>
         only && !label.isConnected ? [element] : reversed ? [label, element] : [element, label];
       const check = async () => {
@@ -2364,12 +2365,19 @@ describe('PageSession', () => {
 
       next.prepend(source);
       await check();
-      expect([...next.children]).toEqual([...visiblePair(source, translation, before), ...visiblePair(stable, neighbor)]);
+      expect([...next.children]).toEqual([...visiblePair(source, translation, before), ...visiblePair(stable, neighbor, neighborFirst)]);
 
       // A host inserting after a paragraph may split the other source/translation pair.
       stable.after(source);
       await check();
-      expect([...next.children]).toEqual([...visiblePair(stable, neighbor), ...visiblePair(source, translation, before)]);
+      expect([...next.children]).toEqual([...visiblePair(stable, neighbor, neighborFirst), ...visiblePair(source, translation, before)]);
+
+      if (neighborFirst) {
+        // A translation-first paragraph can also be split just before the source.
+        stable.before(source);
+        await check();
+        expect([...next.children]).toEqual([...visiblePair(source, translation, before), neighbor, stable]);
+      }
 
       flex.append(source);
       await check();
@@ -3365,12 +3373,12 @@ describe('PageSession', () => {
       })
     });
     const batches = vi.spyOn(session, 'handleMutations');
-    // Deliver the site edit before PageSession's observer receives the insertion.
+    // The first write can be a text replacement without any child insertion.
     const site = new MutationObserver(() => {
       site.disconnect();
       inline.data = 'wonderful';
     });
-    site.observe(document.querySelector('main'), {subtree: true, childList: true});
+    site.observe(document.querySelector('main'), {subtree: true, childList: true, characterData: true});
     vi.useFakeTimers();
     try {
       await session.start();
@@ -3437,6 +3445,71 @@ describe('PageSession', () => {
     }
   });
 
+  it.each([4, 8])('plans the final placement for %i sets of observed blocks', async (count) => {
+    const row = '<p>This is a paragraph.</p><ul><li>This is a list item.</li></ul>' +
+      '<table><tbody><tr><td>This is a table cell.</td></tr></tbody></table>' +
+      '<article style="display:flex;flex-direction:column-reverse"><p style="display:flex">This is a card.</p></article>' +
+      '<div>This is a mixed block.<p>123</p></div>';
+    document.body.innerHTML = `<main lang="en">${row.repeat(count)}</main>`;
+    const main = document.querySelector('main');
+    const total = 5 * count;
+    const translate = vi.fn(async () => '짧은 한국어 문장입니다.');
+    const session = new PageSession({
+      generation: 77, document, provider: makeProvider({translate}),
+      settings: {translationMode: 'translation-only', translatePageTitle: false}
+    });
+    const changes = [];
+    const observer = new MutationObserver((records) => changes.push(...records));
+    observer.observe(main, {subtree: true, childList: true, characterData: true});
+    const batches = vi.spyOn(session, 'handleMutations');
+    const styles = vi.spyOn(window, 'getComputedStyle');
+    const widths = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get');
+    vi.useFakeTimers();
+    try {
+      const started = session.start();
+      await vi.advanceTimersByTimeAsync(500);
+      await started;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(session.renderer.records.size).toBe(total);
+      expect([...session.renderer.records.values()].every(({element}) =>
+        element.textContent.startsWith('짧은 한국어 문장입니다.'))).toBe(true);
+      const observed = batches.mock.calls.flatMap(([records]) => records);
+      // Only the final in-place text write per source, with no label to measure or recover.
+      expect(changes.filter(({type}) => type === 'childList')).toHaveLength(0);
+      expect(changes).toHaveLength(total);
+      expect(widths).not.toHaveBeenCalled();
+      expect(styles.mock.calls.length).toBeLessThanOrEqual(15 * total);
+      expect(batches.mock.calls.length).toBeLessThanOrEqual(total);
+      expect(observed).toHaveLength(total);
+
+      for (const translationMode of ['translation-only', 'original-translation', 'translation-original']) {
+        session.applySettings({translationMode});
+        await vi.advanceTimersByTimeAsync(500);
+        expect(main.querySelectorAll('translight-translation')).toHaveLength(
+          translationMode === 'translation-only' ? 0 : total
+        );
+        changes.length = 0;
+        styles.mockClear();
+        widths.mockClear();
+        session.applySettings({translationMode});
+        await vi.advanceTimersByTimeAsync(500);
+        expect(changes).toHaveLength(0);
+        // Per set, at most twenty computed styles and one ordinary paragraph width.
+        expect.soft(styles.mock.calls.length, translationMode).toBeLessThanOrEqual(4 * total);
+        expect(widths.mock.calls.length).toBeLessThanOrEqual(count);
+      }
+      expect(translate).toHaveBeenCalledTimes(5);
+      expect(vi.getTimerCount()).toBe(0);
+      session.stop();
+      expect(main.innerHTML).toBe(row.repeat(count));
+    } finally {
+      observer.disconnect();
+      vi.restoreAllMocks();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('applies mode changes without calling the provider again', async () => {
     document.body.innerHTML = '<p>Mode paragraph.</p>';
     let calls = 0;
@@ -3456,11 +3529,11 @@ describe('PageSession', () => {
     expect(document.querySelector('p').getAttribute('data-translight-replaced')).toBe('true');
     expect(document.querySelector('p').hasAttribute('data-translight-style')).toBe(false);
     session.applySettings({translationMode: 'translation-original'});
-    expect(document.querySelector('p').textContent).toBe('ko:Mode paragraph.');
-    expect(document.querySelector('p').nextElementSibling?.textContent).toBe('Mode paragraph.');
-    expect(document.querySelector('p').hasAttribute('data-translight-style')).toBe(false);
-    expect(document.querySelector('p [data-translight-replacement-text="true"]')
-      ?.getAttribute('data-translight-style')).toBe('solid-border');
+    const source = document.querySelector('p');
+    expect(source.textContent).toBe('Mode paragraph.');
+    expect(source.previousElementSibling?.textContent).toBe('ko:Mode paragraph.');
+    expect(source.hasAttribute('data-translight-style')).toBe(false);
+    expect(source.previousElementSibling?.getAttribute('data-translight-style')).toBe('solid-border');
     await wait();
     expect(calls).toBe(before);
     session.stop();

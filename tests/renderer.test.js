@@ -276,6 +276,15 @@ describe('TranslationRenderer', () => {
       translatedText: '총 1개의 우승 및 3개의 후보 지명'
     });
 
+    const awards = document.querySelector('#awards');
+    const order = [...awards.children];
+    const changes = new MutationObserver(() => {});
+    changes.observe(awards, {childList: true});
+    renderer.updatePresentation({translationMode: 'original-translation'});
+    expect(changes.takeRecords()).toHaveLength(0);
+    expect([...awards.children]).toEqual(order);
+    changes.disconnect();
+
     const replacementList = document.createElement('ul');
     replacementList.id = 'inline-list';
     replacementList.style.display = 'inline';
@@ -300,10 +309,14 @@ describe('TranslationRenderer', () => {
     expect(replacementTwo.textContent).toBe('1 win & 3 nominations total');
   });
 
-  it('limits recovery to one attempt when a host repeatedly removes a translation', () => {
+  it.each([
+    'original-translation', 'translation-original'
+  ])('limits recovery to one attempt when a host repeatedly removes a translation in %s', (translationMode) => {
     document.body.innerHTML = '<ul><li id="source">List item</li></ul>';
     const source = document.querySelector('#source');
-    const renderer = new TranslationRenderer({document, sessionId: 'rebind-session'});
+    const renderer = new TranslationRenderer({
+      document, sessionId: 'rebind-session', settings: {translationMode}
+    });
     const translation = renderer.insert({
       element: source,
       sourceId: 'rebind-source',
@@ -311,6 +324,8 @@ describe('TranslationRenderer', () => {
       translatedText: '목록 항목'
     });
 
+    const displayed = translationMode === 'translation-original' ? '목록 항목List item' : 'List item목록 항목';
+    expect(source.textContent).toBe(displayed);
     translation.remove();
     expect(renderer.getMissingTranslations()).toEqual([source]);
     expect(renderer.restoreMissingTranslations({elements: [source]})).toEqual({
@@ -319,6 +334,8 @@ describe('TranslationRenderer', () => {
     });
     expect(source.querySelector('translight-translation')).toBe(translation);
 
+    expect(source.textContent).toBe(displayed);
+    expect(source.lastChild).toBe(translation);
     translation.remove();
     expect(renderer.getMissingTranslations()).toEqual([]);
     expect(renderer.restoreMissingTranslations({elements: [source]})).toEqual({
@@ -2277,6 +2294,7 @@ describe('TranslationRenderer', () => {
   });
 
   it('replaces the source text for replacement modes and restores it on cleanup', () => {
+    document.head.innerHTML = '<style>p { font-family: Georgia, serif }</style>';
     const source = document.querySelector('#source');
     const renderer = new TranslationRenderer({
       document,
@@ -2357,7 +2375,9 @@ describe('TranslationRenderer', () => {
     renderer.updatePresentation({translationMode: 'translation-only'});
     expect(source.textContent).toBe('번역문입니다.');
     renderer.updatePresentation({translationMode: 'translation-original'});
-    expect(source.nextElementSibling.textContent).toBe('Updated text');
+    expect(source.previousElementSibling.textContent).toBe('번역문입니다.');
+    expect(source.firstChild).toBe(updated);
+    expect(updated.data).toBe('Updated text');
     renderer.updatePresentation({translationMode: 'original-translation'});
     expect(source.firstChild).toBe(updated);
     expect(updated.data).toBe('Updated text');
@@ -2385,6 +2405,7 @@ describe('TranslationRenderer', () => {
   });
 
   it('keeps replacement-mode highlights on translated text instead of the whole source block', () => {
+    document.head.innerHTML = '<style>p { font-family: Georgia, serif }</style>';
     const source = document.querySelector('#source');
     const renderer = new TranslationRenderer({
       document,
@@ -2482,6 +2503,57 @@ describe('TranslationRenderer', () => {
     );
   });
 
+  it.each([
+    'text-align: center; letter-spacing: 3px',
+    'text-align: center',
+    'letter-spacing: 3px'
+  ])('keeps paragraph typography on translation-first text with %s', (style) => {
+    document.head.innerHTML = `<style>p { ${style} }</style>`;
+    const source = document.querySelector('#source');
+    const original = source.firstChild;
+    const renderer = new TranslationRenderer({
+      document, sessionId: 'paragraph-type', settings: {translationMode: 'translation-original'}
+    });
+    const label = renderer.insert({element: source, sourceId: 'paragraph', translatedText: '가나다라마바사'});
+    for (const displayStyle of [TRANSLATION_STYLES.HIGHLIGHT, TRANSLATION_STYLES.NONE]) {
+      renderer.updatePresentation({displayStyle});
+      expect(source.textContent).toBe('가나다라마바사');
+      expect(source.contains(original)).toBe(true);
+      expect(source.nextSibling).toBe(label);
+      expect(label.textContent).toBe('Original text');
+      expect(source.querySelector(`[${REPLACEMENT_TEXT_ATTRIBUTE}]`) !== null)
+        .toBe(displayStyle === TRANSLATION_STYLES.HIGHLIGHT);
+    }
+    renderer.removeAll();
+    expect(source.firstChild).toBe(original);
+    expect(document.body.innerHTML).toBe('<p id="source">Original text</p>');
+  });
+
+  it('keeps the original paragraph and its text node through both bilingual orders and recovery', () => {
+    const source = document.querySelector('#source');
+    source.lang = 'en';
+    const original = source.firstChild;
+    const renderer = new TranslationRenderer({
+      document, sessionId: 'paragraph-order', settings: {translationMode: 'translation-original'}
+    });
+    const label = renderer.insert({element: source, sourceId: 'paragraph', translatedText: '번역문'});
+    expect(source.firstChild).toBe(original);
+    expect(original.data).toBe('Original text');
+    expect(source.previousSibling).toBe(label);
+    expect(label.textContent).toBe('번역문');
+    expect(label.getAttribute('data-translight-style')).toBe(TRANSLATION_STYLES.HIGHLIGHT);
+    expect(source.hasAttribute(REPLACED_ATTRIBUTE)).toBe(false);
+    label.remove();
+    expect(renderer.restoreMissingTranslations().restored).toEqual([source]);
+    expect(source.previousSibling).toBe(label);
+    renderer.updatePresentation({translationMode: 'original-translation'});
+    expect(source.nextSibling).toBe(label);
+    expect(source.firstChild).toBe(original);
+    expect(original.data).toBe('Original text');
+    renderer.removeAll();
+    expect(document.body.innerHTML).toBe('<p id="source" lang="en">Original text</p>');
+  });
+
   it('keeps translation-original order when a short translation cannot be distributed', () => {
     document.body.innerHTML = '<p id="source"><a href="https://example.com">Open</a> or <em>close</em></p>';
     const source = document.querySelector('#source');
@@ -2491,6 +2563,8 @@ describe('TranslationRenderer', () => {
       settings: {translationMode: TRANSLATION_MODES.TRANSLATION_ORIGINAL}
     });
 
+    const changes = new MutationObserver(() => {});
+    changes.observe(document.body, {childList: true});
     renderer.insert({
       element: source,
       sourceId: 'short-inline-original-source',
@@ -2507,6 +2581,14 @@ describe('TranslationRenderer', () => {
     expect(source.querySelector('em')?.textContent).toBe('close');
     expect(source.hasAttribute(REPLACED_ATTRIBUTE)).toBe(false);
     expect(source.hasAttribute(HIDDEN_ATTRIBUTE)).toBe(false);
+
+    expect.soft(changes.takeRecords()).toHaveLength(1);
+    renderer.updatePresentation({translationMode: TRANSLATION_MODES.TRANSLATION_ORIGINAL});
+    expect.soft(changes.takeRecords()).toHaveLength(0);
+    changes.disconnect();
+    translation.remove();
+    expect(renderer.restoreMissingTranslations({elements: [source]}).restored).toEqual([source]);
+    expect(source.previousSibling).toBe(translation);
 
     renderer.removeAll();
     expect(document.body.innerHTML).toBe(
@@ -2667,7 +2749,7 @@ describe('TranslationRenderer', () => {
         translatedText: '번역된 제목'
       });
 
-      expect(getComputedStyleSpy).toHaveBeenCalledTimes(textRunCount + 3);
+      expect(getComputedStyleSpy).toHaveBeenCalledTimes(textRunCount + 2);
     } finally {
       getComputedStyleSpy.mockRestore();
       renderer.removeAll();
@@ -2893,6 +2975,8 @@ describe('TranslationRenderer', () => {
       ['First value', '첫째'],
       ['Second value', '둘째']
     ]);
+    const writes = new MutationObserver(() => {});
+    writes.observe(document.body, {subtree: true, childList: true});
     for (const block of blocks) renderer.insert({...block, translatedText: translations.get(block.text)});
 
     const cell = document.querySelector('#multi-modes');
@@ -2901,6 +2985,9 @@ describe('TranslationRenderer', () => {
     const groupTexts = () => [...cell.querySelector(groupSelector)?.children ?? []]
       .map((item) => item.textContent);
 
+    expect(writes.takeRecords().flatMap(({addedNodes}) => [...addedNodes])
+      .filter((node) => node.matches?.('translight-translation'))).toHaveLength(2);
+    writes.disconnect();
     expect(sourceLinks()).toEqual(['First value', 'Second value']);
     expect(groupTexts()).toEqual(['첫째', '둘째']);
 
