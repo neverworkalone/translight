@@ -2047,6 +2047,76 @@ describe('PageSession', () => {
     document.documentElement.removeAttribute('lang');
   });
 
+  it('restores the original link and text after a site prepends text immediately before OFF', async () => {
+    document.body.innerHTML = '<p>You can <a href="/terms">read the policy</a> before signing up.</p>';
+    const source = document.querySelector('p');
+    const [start, link, end] = source.childNodes;
+    const label = link.firstChild;
+    const added = document.createTextNode('Updated: ');
+    const translation = '가입하기 전에 정책을 읽어 보세요.';
+    const session = new PageSession({
+      generation: 71,
+      document,
+      settings: {translationMode: 'translation-only', translatePageTitle: false},
+      provider: makeProvider({translate: async () => translation})
+    });
+
+    await session.start();
+    expect(source.textContent).toBe(translation);
+    source.prepend(added);
+    session.stop();
+
+    expect(source.textContent).toBe('Updated: You can read the policy before signing up.');
+    expect(source.childNodes).toHaveLength(4);
+    [added, start, link, end].forEach((node, index) => expect(source.childNodes[index]).toBe(node));
+    expect(link.firstChild).toBe(label);
+    expect(link.getAttribute('href')).toBe('/terms');
+    expect(label.data).toBe('read the policy');
+  });
+
+  it.each([
+    ['translation-only', '<p>You can read the policy before signing up.</p>'],
+    ['translation-original', '<div>First paragraph.<br><br>Second paragraph.</div>']
+  ])('cleans detached %s sources before reuse and restart', async (translationMode, markup) => {
+    document.body.innerHTML = `<main lang="en">${markup}</main><article lang="en"></article>`;
+    const source = document.querySelector('main').firstChild;
+    const first = source.firstChild;
+    const translated = '가입하기 전에 정책을 읽어 보세요.';
+    const session = new PageSession({
+      generation: 71,
+      document,
+      settings: {translationMode, translatePageTitle: false},
+      provider: makeProvider({translate: async () => translated})
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      const initial = source.textContent;
+      expect(initial).toContain(translated);
+      source.remove();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(session.renderer.records.size).toBe(0);
+      const detached = source.outerHTML;
+      document.querySelector('article').append(source);
+      for (let run = 0; run < 2; run += 1) {
+        if (run) await session.start();
+        await vi.advanceTimersByTimeAsync(500);
+        expect(source.textContent).toBe(initial);
+        const wrapper = '[data-translight-replacement-text]';
+        expect(source.querySelector(`${wrapper} ${wrapper}`)).toBeNull();
+        expect(source.querySelector(`${SEGMENT_SELECTOR} ${SEGMENT_SELECTOR}`)).toBeNull();
+        session.stop();
+        expect(source.outerHTML).toBe(markup);
+        expect(source.firstChild).toBe(first);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+      expect(detached).toBe(markup);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('restores inline source text before retranslation after a replacement update', async () => {
     document.body.innerHTML = '<p id="source">Visit <a href="https://openai.com">OpenAI</a> docs</p>';
     const inputs = [];

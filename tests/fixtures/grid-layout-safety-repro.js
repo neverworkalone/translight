@@ -33,6 +33,45 @@ function placementOf(renderer, sourceId) {
   return record?.placement?.kind ?? record?.placement ?? null;
 }
 
+function runGridCleanupCase(siteEdit) {
+  const host = document.createElement('div');
+  host.innerHTML = `
+    <div class="grid" style="margin-bottom:7px !important">
+      <div class="grid-source" style="position:static !important">News</div>
+      <div class="grid-source">Sports</div>
+    </div>
+    <div>Following content</div>
+  `;
+  document.body.appendChild(host);
+  const grid = host.firstElementChild;
+  const sources = [...grid.children];
+  const gap = () => host.lastElementChild.getBoundingClientRect().top - grid.getBoundingClientRect().bottom;
+  const renderer = new TranslationRenderer({document, sessionId: 'grid-cleanup'});
+  const translations = sources.map((element, index) => renderer.insert({
+    element, sourceId: `grid-label-${index}`, translatedText: index ? '스포츠' : '뉴스'
+  }));
+  const reservedGap = gap();
+  const anchored = translations.every((label, index) => {
+    const box = label.getBoundingClientRect();
+    return box.height > 0 && box.width > 0 && getComputedStyle(label).visibility === 'visible' &&
+      box.top >= sources[index].getBoundingClientRect().bottom &&
+      box.bottom <= host.lastElementChild.getBoundingClientRect().top;
+  });
+  if (siteEdit) {
+    sources[0].style.position = 'sticky';
+    grid.style.marginBottom = '57px';
+  }
+  renderer.removeAll();
+  const position = getComputedStyle(sources[0]).position;
+  const finalGap = gap();
+  const passed = anchored && reservedGap > 7 && finalGap === (siteEdit ? 57 : 7) &&
+    position === (siteEdit ? 'sticky' : 'static') && !grid.querySelector('translight-translation') &&
+    sources[0].style.getPropertyPriority('position') === (siteEdit ? '' : 'important') &&
+    grid.style.getPropertyPriority('margin-bottom') === (siteEdit ? '' : 'important');
+  host.remove();
+  return {anchored, reservedGap, position, finalGap, passed};
+}
+
 function runTailOrderCase(insertionOrder, sessionId, update = false) {
   const host = document.createElement('div');
   const layout = document.createElement('div');
@@ -267,6 +306,7 @@ async function run() {
   const multiTranslationRect = rect(multiTranslation);
   const result = {
     fixture: 'grid-layout-safety-repro',
+    gridCleanup: {unchanged: runGridCleanupCase(false), edited: runGridCleanupCase(true)},
     twoRowGrid: {
       placement: placementOf(multiRenderer, 'multi-row-source'),
       translationParent: multiTranslation?.parentElement?.id ||
@@ -324,7 +364,8 @@ async function run() {
     suppressedExternal
   };
 
-  const passed = result.twoRowGrid.placement === 'grid-layout-external' &&
+  const passed = result.gridCleanup.unchanged.passed && result.gridCleanup.edited.passed &&
+    result.twoRowGrid.placement === 'grid-layout-external' &&
     result.twoRowGrid.translationPosition !== 'absolute' &&
     result.twoRowGrid.noOverlap && result.twoRowGrid.outsideGrid &&
     result.clippedSource.placement === 'grid-layout-external' &&

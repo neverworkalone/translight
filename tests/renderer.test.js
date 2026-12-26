@@ -192,7 +192,9 @@ describe('TranslationRenderer', () => {
     expect(source.textContent).toBe('1 win & 3 nominations total');
   });
 
-  it('rebinds an inline-list translation after the host replaces its source item', () => {
+  it.each([
+    'original-translation', 'translation-original'
+  ])('rebinds an inline-list translation after the host replaces its source item in %s', (translationMode) => {
     document.body.innerHTML = `
       <ul id="awards">
         <li id="card" style="display:flex;flex-wrap:wrap">
@@ -208,7 +210,10 @@ describe('TranslationRenderer', () => {
     const source = document.querySelector('#source');
     const card = document.querySelector('#card');
     const list = document.querySelector('#awards');
-    const renderer = new TranslationRenderer({document, sessionId: 'inline-rebind-session'});
+    const original = source.outerHTML;
+    const renderer = new TranslationRenderer({
+      document, sessionId: 'inline-rebind-session', settings: {translationMode}
+    });
     const translation = renderer.insert({
       element: source,
       sourceId: 'inline-rebind-source',
@@ -231,6 +236,11 @@ describe('TranslationRenderer', () => {
     expect(translation.previousElementSibling).toBe(card);
     expect(replacement.getAttribute(SOURCE_ATTRIBUTE)).toBe('inline-rebind-source');
     expect(replacement.getAttribute(TRANSLATED_ATTRIBUTE)).toBe('true');
+    expect(source.outerHTML).toBe(original);
+    if (translationMode === 'translation-original') {
+      expect(replacement.textContent).toBe('총 1개의 우승 및 3개의 후보 지명');
+      expect(translation.textContent).toBe('1 win & 3 nominations total');
+    }
 
     renderer.removeAll();
     expect(document.querySelectorAll('translight-translation')).toHaveLength(0);
@@ -796,6 +806,39 @@ describe('TranslationRenderer', () => {
     expect(source.style.getPropertyValue('width')).toBe('50px');
     expect(source.style.getPropertyValue('white-space')).toBe('nowrap');
     expect(layout.querySelector('#tabs')?.textContent).toBe('ALL');
+  });
+
+  it.each([
+    ['sticky', '57px', 'block'],
+    ['relative', '30px', 'flex'],
+    ['', '', '']
+  ])('preserves later grid styles and priority changes (%s, %s, %s)', (position, margin, display) => {
+    document.body.innerHTML = `
+      <div style="display:grid;margin-bottom:7px !important">
+        <div style="display:flex;position:static !important"><span>L</span><span>I</span><span>VE</span></div>
+      </div>
+    `;
+    const grid = document.body.firstElementChild;
+    const source = grid.firstElementChild;
+    const renderer = new TranslationRenderer({document, sessionId: 'site-styles'});
+    const translation = renderer.insert({element: source, sourceId: 'grid-label', translatedText: '번역'});
+    vi.spyOn(translation, 'getBoundingClientRect').mockReturnValue({height: 23});
+    renderer.syncLayouts();
+    expect(grid.style.marginBottom).toBe('30px');
+    expect(source.style.position).toBe('relative');
+    renderer.updatePresentation({translationMode: 'translation-only'});
+    expect(source.style.getPropertyPriority('display')).toBe('important');
+
+    source.style.position = position;
+    grid.style.marginBottom = margin;
+    source.style.display = display;
+    renderer.removeAll();
+
+    expect([source.style.position, grid.style.marginBottom, source.style.display]).toEqual([position, margin, display]);
+    expect(source.style.getPropertyPriority('position')).toBe('');
+    expect(grid.style.getPropertyPriority('margin-bottom')).toBe('');
+    expect(source.style.getPropertyPriority('display')).toBe('');
+    expect(source.textContent).toBe('LIVE');
   });
 
   it('keeps an anchored translation visible when translation-only cannot replace flex text nodes', () => {
@@ -1663,8 +1706,8 @@ describe('TranslationRenderer', () => {
 
   it('flushes shared grid reservations once and skips unchanged margin writes', () => {
     document.body.innerHTML = `
-      <div id="layout" style="display:grid;grid-template-columns:repeat(3,1fr)">
-        <div id="source-one" style="display:flex">One</div>
+      <div id="layout" style="display:grid;grid-template-columns:repeat(3,1fr);margin-bottom:7px !important">
+        <div id="source-one" style="display:flex;position:static !important">One</div>
         <div id="source-two" style="display:flex">Two</div>
         <div id="source-three" style="display:flex">Three</div>
       </div>
@@ -1678,7 +1721,7 @@ describe('TranslationRenderer', () => {
         sourceId: `shared-grid-source-${index}`,
         translatedText: `번역 ${index + 1}`
       });
-      vi.spyOn(translation, 'getBoundingClientRect').mockReturnValue({height: 20});
+      vi.spyOn(translation, 'getBoundingClientRect').mockReturnValue({height: 30 - index * 5});
       return translation;
     });
     const marginWriteSpy = vi.spyOn(layout.style, 'setProperty');
@@ -1693,7 +1736,72 @@ describe('TranslationRenderer', () => {
     expect(marginWriteSpy.mock.calls.filter(([property]) => property === 'margin-bottom'))
       .toHaveLength(0);
 
+    expect(layout.style.marginBottom).toBe('37px');
+    const first = document.querySelector('#source-one');
+    renderer.remove(first);
+    expect(first.style.position).toBe('static');
+    expect(first.style.getPropertyPriority('position')).toBe('important');
+    expect(layout.style.marginBottom).toBe('32px');
+    layout.style.marginBottom = '57px';
+    renderer.remove(document.querySelector('#source-two'));
+    expect(layout.style.marginBottom).toBe('57px');
     renderer.removeAll();
+    expect(layout.style.marginBottom).toBe('57px');
+  });
+
+  it.each([
+    [24, 'removeAll'], [48, 'removeAll'],
+    [24, 'pruneDisconnected'], [48, 'pruneDisconnected']
+  ])('bounds cleanup work for %i replacements sharing a grid margin on %s', (count, cleanup) => {
+    const grid = document.createElement('div');
+    grid.style.cssText = `display:grid;grid-template-columns:repeat(${count},1fr);margin-bottom:7px !important`;
+    grid.innerHTML = '<p style="display:flex">Original</p>'.repeat(count);
+    document.body.replaceChildren(grid);
+    const renderer = new TranslationRenderer({
+      document, sessionId: 'grid-cleanup', settings: {translationMode: 'translation-original'}
+    });
+    const measurements = [...grid.children].map((element, index) => {
+      const translation = renderer.insert({element, sourceId: `label-${index}`, translatedText: '번역'});
+      // Descending heights force a new maximum after each individual release.
+      // The fraction identifies these heights in maximum comparisons.
+      return vi.spyOn(translation, 'getBoundingClientRect').mockReturnValue({height: count - index + 0.125});
+    });
+    renderer.syncLayouts();
+    expect(grid.style.marginBottom).toBe(`${count + 8}px`);
+    measurements.forEach((measure) => measure.mockClear());
+    if (cleanup === 'pruneDisconnected') grid.remove();
+    const changes = new MutationObserver(() => {});
+    changes.observe(grid, {subtree: true, characterData: true, attributeFilter: ['style']});
+    const reads = vi.spyOn(Node.prototype, 'nodeValue', 'get');
+    const max = vi.spyOn(Math, 'max');
+    const layout = vi.spyOn(window, 'getComputedStyle');
+    try {
+      renderer[cleanup]();
+      renderer[cleanup]();
+      const mutations = changes.takeRecords();
+      const work = {
+        textReads: reads.mock.calls.length,
+        textWrites: mutations.filter(({type}) => type === 'characterData').length,
+        marginWrites: mutations.filter(({target}) => target === grid).length,
+        sourceWrites: mutations.filter(({target}) => target.parentNode === grid).length,
+        heightVisits: max.mock.calls.filter(([, height]) => height % 1 === 0.125).length,
+        styleReads: layout.mock.calls.length,
+        geometryReads: measurements.reduce((sum, measure) => sum + measure.mock.calls.length, 0)
+      };
+      expect(work).toEqual({
+        textReads: count, textWrites: count, marginWrites: 1, sourceWrites: count,
+        heightVisits: 0, styleReads: 0, geometryReads: 0
+      });
+      expect(grid.style.marginBottom).toBe('7px');
+      expect(grid.style.getPropertyPriority('margin-bottom')).toBe('important');
+      expect(grid.textContent).toBe('Original'.repeat(count));
+    } finally {
+      changes.disconnect();
+      reads.mockRestore();
+      max.mockRestore();
+      layout.mockRestore();
+      renderer.removeAll();
+    }
   });
 
   it('leaves explicitly placed grid sources in their original outer layout', () => {
@@ -2211,6 +2319,50 @@ describe('TranslationRenderer', () => {
 
     renderer.removeAll();
     expect(document.body.innerHTML).toBe('<p id="source">Original text</p>');
+  });
+
+  it('preserves site edits, removals and same-value replacement nodes on individual cleanup', () => {
+    document.body.innerHTML = '<p>Read <a>the policy</a><em> now</em> please.</p>';
+    const source = document.querySelector('p');
+    const [start, link, removed, end] = source.childNodes;
+    const renderer = new TranslationRenderer({
+      document, sessionId: 'site-edits', settings: {translationMode: 'translation-original'}
+    });
+    renderer.insert({element: source, sourceId: 'policy', translatedText: '지금 정책을 읽어 보세요.'});
+    const replacement = document.createTextNode(link.textContent);
+    const siteText = replacement.data;
+    link.replaceChildren(replacement);
+    expect(renderer.isCurrentPresentation(source)).toBe(false);
+    start.data = 'Updated ';
+    removed.remove();
+    const extra = document.createElement('b');
+    extra.textContent = '!';
+    end.parentNode.append(extra);
+
+    renderer.remove(source);
+    expect(source.innerHTML).toBe(`Updated <a>${siteText}</a> please.<b>!</b>`);
+    expect(link.firstChild).toBe(replacement);
+    expect(source.lastChild).toBe(extra);
+    expect(removed.isConnected).toBe(false);
+    expect(removed.innerHTML).toBe(' now');
+    renderer.removeAll();
+  });
+
+  it('restores the latest site text across mode switches', () => {
+    const source = document.querySelector('#source');
+    const renderer = new TranslationRenderer({document, sessionId: 'latest-text'});
+    renderer.insert({element: source, sourceId: 'source', translatedText: '번역문입니다.'});
+    const updated = document.createTextNode('Updated text');
+    source.replaceChildren(updated);
+    renderer.updatePresentation({translationMode: 'translation-only'});
+    expect(source.textContent).toBe('번역문입니다.');
+    renderer.updatePresentation({translationMode: 'translation-original'});
+    expect(source.nextElementSibling.textContent).toBe('Updated text');
+    renderer.updatePresentation({translationMode: 'original-translation'});
+    expect(source.firstChild).toBe(updated);
+    expect(updated.data).toBe('Updated text');
+    renderer.removeAll();
+    expect(source.innerHTML).toBe('Updated text');
   });
 
   it('spaces wrapped highlight lines and keeps mini highlight padding half-sized', () => {
