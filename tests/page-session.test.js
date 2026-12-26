@@ -26,6 +26,182 @@ function wait(milliseconds = 140) {
 }
 
 describe('PageSession', () => {
+  // Track connected DOM writes across microtasks, including style changes.
+  // Detached translation preparation does not invalidate document layout.
+  it.each([100, 200])('batches layout work for %i cached paragraphs', async (count) => {
+    const text = '고정된 한국어 번역입니다.';
+    const sources = Array.from({length: count}, (_, i) => `This is English paragraph number ${i}.`);
+    document.body.innerHTML = '<main lang="en">' + sources.map((s) => `<p>${s}</p>`).join('') + '</main>';
+    const main = document.querySelector('main');
+    const translate = vi.fn();
+    const translationCache = new Map(sources.map((s) => [`default\u0000${s}`, text]));
+    let dirty = false;
+    let crossings = 0;
+    let writes = 0;
+    const collect = (records) => {
+      writes += records.length;
+      if (records.length) dirty = true;
+    };
+    const changes = new MutationObserver(collect);
+    const read = () => {
+      collect(changes.takeRecords());
+      if (dirty) crossings++;
+      dirty = false;
+    };
+    const computed = window.getComputedStyle;
+    const styles = vi.spyOn(window, 'getComputedStyle').mockImplementation((...args) => {
+      read();
+      return computed.apply(window, args);
+    });
+    const widths = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(() => {
+      read();
+      return 420;
+    });
+    const rects = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(() => {
+      read();
+      return new DOMRect(0, 0, 420, 20);
+    });
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    const frames = vi.spyOn(window, 'requestAnimationFrame');
+    let completed;
+    let delivery;
+    const session = new PageSession({
+      generation: 83, document, translationCache, provider: makeProvider({translate}),
+      settings: {translatePageTitle: false},
+      sendStatus: ({status, translatedCount}) => {
+        if (status === 'TRANSLATING') {
+          // Exclude initial collection from the rendering budget.
+          for (const spy of [styles, widths, rects, timers, frames]) spy.mockClear();
+          changes.observe(main, {attributes: true, childList: true, subtree: true});
+          delivery = vi.spyOn(session.queue, 'onResult');
+        }
+        if (status === 'ACTIVE') completed = [translatedCount, main.querySelectorAll('translight-translation').length];
+      }
+    });
+    try {
+      await session.start();
+      collect(changes.takeRecords());
+      expect(completed).toEqual([count, count]);
+      expect(translate).not.toHaveBeenCalled();
+      expect([...main.querySelectorAll('p')].every((p) =>
+        p.nextElementSibling.textContent === text && p.nextElementSibling.style.width === '420px'
+      )).toBe(true);
+      // Three concurrent results share a read phase. A cache yield can
+      // split the last group in each 16-result slice.
+      const slices = Math.ceil(count / CACHE_RESULT_BATCH_SIZE);
+      const groups = (slices - 1) * Math.ceil(CACHE_RESULT_BATCH_SIZE / 3) +
+        Math.ceil((count - (slices - 1) * CACHE_RESULT_BATCH_SIZE) / 3);
+      expect(crossings).toBeLessThan(groups);
+      // Four source attributes and one fully styled sibling per paragraph.
+      expect(writes).toBeLessThanOrEqual(5 * count);
+      expect(styles.mock.calls.length).toBeLessThanOrEqual(6 * count);
+      expect(widths.mock.calls.length).toBeLessThanOrEqual(count);
+      expect(rects.mock.calls.length).toBeLessThanOrEqual(count);
+      // Each scheduled render returns a single completion promise to all
+      // participating queue slots. Timer yields are a separate budget.
+      const completions = new Set(delivery.mock.results.map(({value}) => value));
+      expect(completions.size).toBeLessThanOrEqual(groups);
+      expect(timers.mock.calls.length + frames.mock.calls.length).toBe(slices - 1);
+    } finally {
+      changes.disconnect();
+      session.stop({notify: false});
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each([12, 24])('measures %i simultaneous provider labels together before reserving grid space', async (count) => {
+    document.body.innerHTML = `<main lang="en" style="display:grid;grid-template-columns:repeat(${count},1fr);margin-bottom:7px">
+      ${Array.from({length: count}, (_, i) => `<p style="display:flex">English item ${i}.</p>`).join('')}
+    </main>`;
+    const grid = document.querySelector('main');
+    const writes = vi.spyOn(grid.style, 'setProperty');
+    let dirty = false;
+    const changes = new MutationObserver(() => { dirty = true; });
+    changes.observe(grid, {subtree: true, childList: true, attributes: true});
+    let phases = 0;
+    let heights = 0;
+    const rects = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function () {
+      if (this.localName !== 'translight-translation') return new DOMRect();
+      if (changes.takeRecords().length || dirty) phases++;
+      dirty = false;
+      // Strictly increasing heights require a new maximum in every batch.
+      return new DOMRect(0, 0, 120, 20 + ++heights);
+    });
+    const session = new PageSession({
+      generation: 83, document, settings: {translatePageTitle: false},
+      provider: makeProvider({translate: async () => '번역'})
+    });
+    try {
+      await session.start();
+      expect(grid.querySelectorAll('p > translight-translation')).toHaveLength(count);
+      expect(grid.style.marginBottom).toBe(`${27 + count}px`);
+      expect(heights).toBe(count);
+      expect.soft(phases).toBeLessThanOrEqual(count / 3);
+      const margins = writes.mock.calls.filter(([name]) => name === 'margin-bottom');
+      expect(margins.length).toBeLessThanOrEqual(count / 3);
+    } finally {
+      changes.disconnect();
+      session.stop({notify: false});
+      rects.mockRestore();
+      writes.mockRestore();
+    }
+    expect(grid.style.marginBottom).toBe('7px');
+  });
+
+  it.each([12, 24])('bounds reads across window and observer resize for %i siblings', async (count) => {
+    document.body.innerHTML = '<main lang="en">' +
+      Array.from({length: count}, (_, i) => `<p>English paragraph ${i}.</p>`).join('') + '</main>';
+    const main = document.querySelector('main');
+    const sources = [...main.children];
+    let resize;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback) { resize = callback; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    vi.useFakeTimers();
+    let width = 720;
+    const changes = new MutationObserver(() => {});
+    let interleaved = 0;
+    const widths = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(() => {
+      interleaved += changes.takeRecords().length;
+      return width;
+    });
+    const session = new PageSession({
+      generation: 83, document, provider: makeProvider(), settings: {translatePageTitle: false}
+    });
+    try {
+      await session.start();
+      changes.observe(main, {subtree: true, attributeFilter: ['style']});
+      const styles = vi.spyOn(window, 'getComputedStyle');
+      for (width of [320, 580]) {
+        widths.mockClear();
+        styles.mockClear();
+        window.dispatchEvent(new Event('resize'));
+        await vi.advanceTimersByTimeAsync(20);
+        resize([main, ...sources].map((target) => ({target, borderBoxSize: [{inlineSize: width}]})));
+        expect(sources.every((p) => p.nextElementSibling.style.width === `${width}px`)).toBe(true);
+        expect.soft(widths.mock.calls.length).toBeLessThanOrEqual(count);
+        expect.soft(styles.mock.calls.length).toBeLessThanOrEqual(2 * count);
+        expect.soft(interleaved).toBe(0);
+        expect(changes.takeRecords()).toHaveLength(0);
+      }
+      changes.disconnect();
+      // An independent observer delivery must still update its own target.
+      width = 240;
+      resize([{target: sources[0], borderBoxSize: [{inlineSize: width}]}]);
+      expect(sources[0].nextElementSibling.style.width).toBe('240px');
+      expect(sources[1].nextElementSibling.style.width).toBe('580px');
+    } finally {
+      changes.disconnect();
+      session.stop({notify: false});
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it('does not close an injected provider before its first start', async () => {
     document.body.innerHTML = '<p>Close-aware provider.</p>';
     const provider = new DummyTranslateProvider({delayMs: 0});
@@ -1266,6 +1442,57 @@ describe('PageSession', () => {
     } finally {
       session.stop({notify: false});
       vi.useRealTimers();
+    }
+  });
+
+  it.each(['edit', 'OFF', 'route'])('rechecks a pending batch after %s before writing anything', async (action) => {
+    const texts = ['First English story.', 'Second English story.', 'Third English story.'];
+    document.body.innerHTML = texts.map((text) => `<p>${text}</p>`).join('');
+    const [first, second] = document.querySelectorAll('p');
+    const cache = new Map(texts.map((text) => [`default\u0000${text}`, `번역 ${text}`]));
+    const completed = [];
+    const session = new PageSession({
+      generation: 83, document, translationCache: cache, provider: makeProvider(),
+      settings: {translatePageTitle: false},
+      sendStatus: ({status, translatedCount}) => {
+        if (status === 'ACTIVE') completed.push(translatedCount);
+      }
+    });
+    const inserted = [];
+    const observer = new MutationObserver((records) => {
+      for (const {addedNodes} of records) {
+        for (const node of addedNodes) {
+          if (node.localName === 'translight-translation') inserted.push(node.textContent);
+        }
+      }
+    });
+    observer.observe(document.body, {childList: true});
+    // The first two cache hits are ready before this microtask. Change the
+    // site before the shared presentation runs, without an observer rescan.
+    vi.spyOn(cache, 'get').mockImplementation((key) => {
+      if (key.endsWith(texts[2])) queueMicrotask(() => {
+        if (action === 'OFF') session.stop();
+        if (action === 'route') {
+          session.beginRouteChange({routeGeneration: 1});
+          document.body.innerHTML = '<p>New route story.</p>';
+          session.applyRouteDecision({routeGeneration: 1, continueTranslation: true});
+        }
+        if (action === 'edit') {
+          first.textContent = 'Latest story.';
+          second.hidden = true;
+        }
+      });
+      return Map.prototype.get.call(cache, key);
+    });
+    try {
+      await session.start();
+      const expected = {edit: ['번역 Third English story.'], OFF: [], route: ['ko:New route story.']};
+      expect(inserted).toEqual(expected[action]);
+      expect(completed).toEqual(action === 'OFF' ? [] : [1]);
+    } finally {
+      observer.disconnect();
+      cache.get.mockRestore();
+      session.stop({notify: false});
     }
   });
 

@@ -1,5 +1,5 @@
 import { collectTranslationBlocks, SEGMENT_SELECTOR } from './block-collector.js';
-import { TranslationQueue } from './translation-queue.js';
+import { CACHE_RESULT_BATCH_SIZE, TranslationQueue } from './translation-queue.js';
 import { ChromeTranslateProvider } from '../translation/chrome-provider.js';
 import { MODEL_STATE } from '../translation/model-state.js';
 import { isTranslationCancelled, TranslationCancelledError } from '../translation/provider.js';
@@ -353,6 +353,14 @@ export class PageSession {
     this.failedCount = 0;
     this.firstError = null;
     let queue;
+    let batch;
+    const isCurrent = (block) => this.queue === queue && !queue.cancelled && !signal?.aborted &&
+      this.isCurrent() && !this.routeDecisionPending && block.routeGeneration === this.routeGeneration;
+    const onError = (error, block) => {
+      if (!isCurrent(block) || isTranslationCancelled(error)) return;
+      this.firstError ??= error;
+      this.failedCount += 1;
+    };
     queue = new TranslationQueue({
       waitForProvider: () => this.waitForRetiredQueues(signal),
       translate: async (text, {signal}) => this.provider.translate(text, {signal}),
@@ -364,24 +372,27 @@ export class PageSession {
       signal,
       isCurrent: () => this.isCurrent(),
       onResult: (block, translatedText) => {
-        if (!this.isCurrent() || this.routeDecisionPending ||
-            block?.routeGeneration !== this.routeGeneration ||
-            !block?.element?.isConnected ||
-            (!block.segment && !this.renderer?.canApplyResult(block, this.settings.targetLanguage))) return;
-        const translation = this.renderer?.insert({...block, translatedText, targetLanguage: this.settings.targetLanguage});
-        if (translation) {
-          // Generated translations are block-level content in the default
-          // presentation and can move every pending source below them.
-          this.queue?.invalidateLayout?.();
-          this.translatedCount += 1;
+        // Share one microtask among ready results. Never hold the first
+        // visible paragraph for a slower request or a background-tab frame.
+        if (!batch) {
+          const results = [];
+          const done = Promise.resolve().then(() => {
+            if (batch?.results === results) batch = null;
+            if (!isCurrent(results[0])) return;
+            const count = this.renderer.insertBatch(results, this.settings.targetLanguage, isCurrent, onError);
+            if (count && isCurrent(results[0])) {
+              queue.invalidateLayout();
+              this.translatedCount += count;
+            }
+          });
+          batch = {results, done};
         }
+        const {results, done} = batch;
+        results.push({...block, translatedText});
+        if (results.length === CACHE_RESULT_BATCH_SIZE) batch = null;
+        return done;
       },
-      onError: (error, block) => {
-        if (!this.isCurrent() || this.routeDecisionPending ||
-            block?.routeGeneration !== this.routeGeneration) return;
-        this.firstError ??= error;
-        this.failedCount += 1;
-      }
+      onError
     });
     this.queue = queue;
     if (this.paused) this.queue.pause();

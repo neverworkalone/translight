@@ -509,7 +509,12 @@ export class TranslationQueue {
         value = await this.translateUncached(text, cacheKey);
       }
       if (this.cancelled || !this.isCurrent() || this.signal?.aborted) return;
-      if (!linkGroup && value) this.onResult(block, value, {fromCache});
+      if (!linkGroup && value) {
+        // Keep the source reserved and the queue busy until its presentation
+        // is committed, including link requests started by that presentation.
+        const applied = this.onResult(block, value, {fromCache});
+        if (applied?.then) await applied;
+      }
     } catch (error) {
       if (this.cancelled || !this.isCurrent() || this.signal?.aborted) return;
       if (!linkGroup && error?.code !== 'CANCELLED') this.onError(error, block);
