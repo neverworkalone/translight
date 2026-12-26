@@ -1,6 +1,8 @@
 # Translight Development Guidelines
 
-Scope: implementation, bug fixes, and validation for `neverworkalone/translight`.
+Use this guide for implementation, validation, and PR follow-up in `neverworkalone/translight`. [REVIEW.md](REVIEW.md) alone defines how an independent reviewer evaluates and merges a PR.
+
+Translight translates English webpages into Korean with Chrome's built-in Translator API. Preserve the original page and the user's chosen display mode.
 
 Core principle: **Do not patch by assumption. Reproduce the failure before changing code, then verify the fix under the same conditions. When changing DOM-processing paths, validate both functionality and performance.**
 
@@ -15,8 +17,19 @@ Core principle: **Do not patch by assumption. Reproduce the failure before chang
 * If older planning documents conflict with current behavior, DO NOT make product-policy decisions on your own.
 * Keep changes scoped to the confirmed cause or requested task.
 * DO NOT mix unrelated refactoring, feature expansion, or dependency additions into the same change.
-* Distinguish implementation requests from review requests.
-* When asked only to review, DO NOT modify product code yourself.
+* Use [README.md](README.md) as the documentation entry point. Consult the relevant product contracts before changing behavior. When porting a policy from another branch, reconcile it with current `master` and preserve unrelated requirements.
+* Keep credentials out of diagnostics, logs, and GitHub. Check whether a secret is configured without printing its value or dumping the environment.
+
+### Starting a New Issue
+
+* Unless the user specifies another base, start new issue work from the latest remote `master`. Check `git ls-remote origin refs/heads/master` and fetch if the commit is missing locally.
+* Preserve unrelated work. Use a separate worktree when needed and run `npm ci` in a fresh worktree that lacks dependencies.
+* Continue existing work and review fixes on their assigned branch.
+
+### Review Boundary
+
+* Creating, updating, or monitoring a PR is implementation work. Never request a review, review your own changes, or merge your own PR.
+* Only enter the independent review workflow on an explicit review assignment. Follow [REVIEW.md](REVIEW.md) at the PR HEAD. Leave product changes to the implementer.
 
 ## 2. Fixes and Validation
 
@@ -85,6 +98,7 @@ If a test itself is wrong, fix the test for a stated reason and re-confirm that 
 * For Translight development and regression testing, NEVER control or attach to the user's regular Google Chrome.
 * NEVER use browser automation, AppleScript, or an existing Chrome debugging session as a substitute for Chrome for Testing.
 * Always launch the repository-managed Chrome for Testing through the documented CFT runner.
+* For local CFT validation, use a clean checkout and an extension built from that same commit. Verify that `git status --porcelain=v1 --untracked-files=all` is empty before building. Never override build metadata to bypass these checks.
 * Verify that the reported browser path is `Google Chrome for Testing.app` before accepting browser-test results.
 * If Chrome for Testing cannot be launched, report validation as blocked. Do not fall back to regular Google Chrome.
 * Use the user's regular Chrome only when the user explicitly requests it for the current task.
@@ -134,6 +148,8 @@ If a test itself is wrong, fix the test for a stated reason and re-confirm that 
 
 ### Test Integrity
 
+* Tie each new check to a supported failure path or a required product invariant. Reuse existing coverage when it already protects that behavior. Avoid speculative tests that add recurring CI and maintenance cost.
+* For a shared defect, fix the common cause and cover the class of failure with the smallest representative regression. Keep site-specific exceptions local to verified site behavior.
 * Tests MUST exercise production code.
 * DO NOT reimplement the fix inside the test.
 * DO NOT mock the function under test into succeeding.
@@ -183,13 +199,23 @@ Passing the full automated test suite alone does NOT prove that the reported use
 
 Do not report results from an older commit or patch state as validation of the latest change.
 
-## Review Feedback
+## 5. PR Submission and Follow-up
 
-When asked to check PR review comments, evaluate the feedback rather than merely summarizing it: fix findings you agree with, and explain your reasoning when you disagree.
+### Opening a PR
 
-* Read all current review comments and threads.
-* Evaluate each comment against the current code and PR head.
-* If you agree with the finding, fix it and run the relevant validation.
-* If you disagree, explain why with concrete technical reasoning instead of changing the code.
-* Push confirmed fixes to the existing PR.
-* DO NOT self-review or merge the PR unless explicitly asked.
+* Create or update a ready-for-review PR when appropriate. Use English for commits and PR titles and Korean for the PR description. Include the relevant issue, approach, validation evidence, and remaining limits.
+* Immediately before opening a PR for a linked issue, read the issue's current labels and copy them to the PR. Explicit PR label instructions override conflicting labels. Keep unrelated labels and verify the result.
+
+### Monitoring
+
+* Check the PR immediately after creation and after every implementation push to it, then every five minutes until merged, closed, or monitoring is canceled. Use supported scheduling. Never use shell sleep or rapid polling. Report any execution limits.
+* Read all submitted reviews, PR conversation comments, inline threads, and replies. Collect each complete batch before acting. Track the HEAD and processed feedback IDs so retries do not repeat fixes or replies.
+* Never request a review or re-review, including `@codex review`. Avoid repetitive status comments.
+* When the user says `머지했다`, accept that confirmation without querying merge status again. Stop monitoring and clean up the task worktree and branch, preserving unrelated work.
+
+### Handling Feedback
+
+* **PASS (`+1` or legacy `+2`) requires no response.** Do not acknowledge it, reply inline, post a status comment, push a commit, or trigger another review because of it. Continue scheduled monitoring.
+* Evaluate each blocking `-1` and other actionable feedback against the current HEAD and requirements. Address accepted findings together, validate the changes, and push to the same PR.
+* Reply once per actionable blocking review with the fix and evidence, or explain a disagreement with concrete evidence. A rebuttal can resolve a finding on an unchanged HEAD. Never create a dummy commit to trigger review.
+* If a shared dependency blocks the fix, check existing issues and PRs before proposing separate work. Report unresolved dependencies or disputes to the owner with the evidence and decision needed.
