@@ -479,6 +479,14 @@ function matchesBoundary({node, split, index, doubleBreak}, part, direction) {
   return !split || edge.nodeValue === (split.nodes ? split.parts.at(index).text : split.value);
 }
 
+// Once a range is displayed its wrapper occupies the original range.
+// Only paragraph separators determine whether siblings need regrouping.
+export function hasCurrentSegmentBreaks(wrapper, {before, after}) {
+  const isBreakEdge = (edge) => edge.doubleBreak || edge.split?.parts.at(edge.index)?.separator;
+  return (!isBreakEdge(before) || matchesBoundary(before, wrapper, 'previousSibling')) &&
+    (!isBreakEdge(after) || matchesBoundary(after, wrapper, 'nextSibling'));
+}
+
 export function isCurrentSegment({element, segment, text}, targetLanguage) {
   if (!element.isConnected || isGenerated(element) || isHidden(element) || isExcluded(element) ||
       element.closest(SEGMENT_SELECTOR) || !isTranslatableBlock(element, text, targetLanguage) ||

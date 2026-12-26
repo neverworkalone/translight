@@ -2054,6 +2054,50 @@ describe('PageSession', () => {
     }
   });
 
+  it.each([
+    ['\n\n', '\n', 0],
+    ['<br><br>', '<br>', 150]
+  ])('recollects the whole paragraph when a partially displayed %j boundary collapses',
+    async (separator, remaining, delay) => {
+      document.body.innerHTML = `<p>First paragraph.${separator}Second paragraph.</p>`;
+      const source = document.body.firstChild;
+      const original = source.firstChild;
+      const late = Promise.withResolvers();
+      const translate = vi.fn(async (text) => {
+        if (text === 'Second paragraph.') return late.promise;
+        return text === 'First paragraph.' ? '첫 번역' : '통합 번역';
+      });
+      const session = new PageSession({
+        generation: 76, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+      });
+      vi.useFakeTimers();
+      try {
+        const run = session.start();
+        await vi.advanceTimersByTimeAsync(10);
+        expect(source.querySelector('translight-translation').textContent).toBe('첫 번역');
+        expect(source.querySelectorAll(SEGMENT_SELECTOR)).toHaveLength(1);
+        if (remaining === '\n') source.lastChild.previousSibling.data = remaining;
+        else source.querySelector('br').remove();
+        await vi.advanceTimersByTimeAsync(delay);
+        late.resolve('오래된 번역');
+        await run;
+        await vi.advanceTimersByTimeAsync(500);
+        expect(translate.mock.calls.map(([text]) => text)).toEqual([
+          'First paragraph.', 'Second paragraph.', 'First paragraph. Second paragraph.'
+        ]);
+        expect([...document.querySelectorAll('translight-translation')].map((node) => node.textContent))
+          .toEqual(['통합 번역']);
+        expect(source.querySelector(SEGMENT_SELECTOR)).toBeNull();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        session.stop();
+        vi.useRealTimers();
+      }
+      expect(source.innerHTML).toBe(`First paragraph.${remaining}Second paragraph.`);
+      expect(source.firstChild).toBe(original);
+      expect(source.childNodes).toHaveLength(remaining === '\n' ? 1 : 3);
+    });
+
   it('recollects a pending piece edited after its sibling has already appeared', async () => {
     document.body.innerHTML = '<p lang="en">First paragraph.\n\nSecond paragraph.</p>';
     const source = document.body.firstChild;
@@ -3936,7 +3980,7 @@ describe('PageSession', () => {
 });
 
 describe('Segment processing costs', () => {
-  it('bounds source reads and DOM changes through observed display and teardown', async () => {
+  it.each([false, true])('bounds observed display and teardown work (collapse=%s)', async (collapse) => {
     const measure = async (count) => {
       const ids = Array.from({length: count / 2}, (_, index) => index + 100);
       document.body.innerHTML = '<main lang="en"><p>' +
@@ -3978,6 +4022,21 @@ describe('Segment processing costs', () => {
         await session.start();
         await vi.advanceTimersByTimeAsync(500);
         const displayed = main.querySelectorAll('translight-translation').length;
+        if (collapse) {
+          // Measure the edit batch separately. One delivery invalidates both
+          // complete groups, even though it contains many separator changes.
+          records.length = 0;
+          timers.mockClear();
+          for (const key of Object.keys(work)) work[key] = 0;
+          for (const part of main.firstChild.childNodes) {
+            if (part.nodeType === 3) part.data = '\n';
+          }
+          const breaks = main.lastChild.querySelectorAll('br');
+          for (let i = 0; i < breaks.length; i += 2) breaks[i].remove();
+          await vi.advanceTimersByTimeAsync(500);
+          expect(main.querySelectorAll(SEGMENT_SELECTOR)).toHaveLength(0);
+          expect(main.querySelectorAll('translight-translation')).toHaveLength(2);
+        }
         session.stop();
         records.push(...observer.takeRecords());
         const removed = new Set();
@@ -3986,7 +4045,7 @@ describe('Segment processing costs', () => {
           for (const node of removedNodes) removed.add(node);
           for (const node of addedNodes) if (removed.delete(node)) work.moves += 1;
         }
-        expect(translate).toHaveBeenCalledTimes(count);
+        expect(translate).toHaveBeenCalledTimes(count + (collapse ? 2 : 0));
         expect(displayed).toBe(count);
         expect(timers.mock.calls.length).toBeLessThanOrEqual(2);
         expect(vi.getTimerCount()).toBe(0);

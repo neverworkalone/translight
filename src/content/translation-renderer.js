@@ -8,6 +8,7 @@ import {
   SEGMENT_ATTRIBUTE,
   SEGMENT_ID_ATTRIBUTE,
   SEGMENT_SELECTOR,
+  hasCurrentSegmentBreaks,
   hasVisibleBlockDescendant,
   isCurrentSegment,
   isEligibleSource,
@@ -1958,6 +1959,7 @@ export class TranslationRenderer {
     this.sessionId = sessionId;
     this.records = new Map();
     this.segments = new Map();
+    this.segmentGroups = new WeakMap();
     this.splitByNode = new WeakMap();
     this.recordsByElement = new WeakMap();
     this.replacementWrites = null;
@@ -2419,15 +2421,28 @@ export class TranslationRenderer {
     return split.nodes[index];
   }
 
-  removeSegments() {
-    for (const wrapper of this.segments.keys()) {
+  removeInvalidSegmentGroup(parent) {
+    const group = this.segmentGroups.get(parent);
+    if (!group) return;
+    for (const wrapper of group) {
+      if (wrapper.parentNode === parent && !hasCurrentSegmentBreaks(wrapper, this.segments.get(wrapper).segment)) {
+        this.removeSegments(group);
+        return;
+      }
+    }
+  }
+
+  removeSegments(wrappers = this.segments.keys()) {
+    for (const wrapper of wrappers) {
       if (!this.remove(wrapper)) this.releaseSegment(wrapper);
     }
   }
 
   releaseSegment(wrapper) {
-    const cuts = this.segments.get(wrapper);
-    if (!cuts) return;
+    const entry = this.segments.get(wrapper);
+    if (!entry) return;
+    const {cuts, group} = entry;
+    group.delete(wrapper);
     this.segments.delete(wrapper);
     const parent = wrapper.parentNode;
     if (parent) {
@@ -2454,7 +2469,10 @@ export class TranslationRenderer {
 
     const wrapper = this.document.createElement('span');
     const cuts = new Set();
-    this.segments.set(wrapper, cuts);
+    const group = this.segmentGroups.get(element) ?? new Set();
+    this.segmentGroups.set(element, group);
+    group.add(wrapper);
+    this.segments.set(wrapper, {cuts, group, segment});
     let translation;
     try {
       wrapper.setAttribute(SEGMENT_ATTRIBUTE, GENERATED_VALUE);

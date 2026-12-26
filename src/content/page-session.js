@@ -637,6 +637,7 @@ export class PageSession {
     let needsRecordCleanup = false;
     const targetedRecoveryElements = new Set();
     const targetedSourceRecords = new Set();
+    const changedParents = new Set();
     const addTargetedRecovery = (element) => {
       const record = this.renderer?.getRecordForElement?.(element);
       if (record?.element) targetedRecoveryElements.add(record.element);
@@ -684,6 +685,7 @@ export class PageSession {
         }
         if (!added.length && !removed.length) continue;
         hasRelevantMutation = true;
+        changedParents.add(record.target);
         const changedBlock = getClosestBlock(record.target);
         // Moving a whole translated block does not edit the direct text of
         // an untranslated container. Avoid recollecting all of its siblings.
@@ -711,6 +713,7 @@ export class PageSession {
       }
       if (record.type === 'characterData') {
         hasRelevantMutation = true;
+        changedParents.add(mutationTarget);
         const block = getClosestBlock(record.target);
         addMutationRoot(block);
         addTargetedRecovery(block);
@@ -729,6 +732,9 @@ export class PageSession {
       addMutationRoot(containsBlocks ? record.target : block ?? record.target);
       addTargetedSourceRestore(block);
     }
+    // Restore a broken split before recollecting its parent. A pending
+    // response can be rejected before or after the observer is delivered.
+    for (const parent of changedParents) this.renderer?.removeInvalidSegmentGroup(parent);
     if (hasRelevantMutation) this.queue?.invalidateLayout?.();
     if (needsRecordCleanup) this.pendingMutationNeedsCleanup = true;
     for (const record of targetedSourceRecords) this.pendingMutationSourceRecords.add(record);
