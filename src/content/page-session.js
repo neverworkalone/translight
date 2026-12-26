@@ -168,7 +168,8 @@ export class PageSession {
     const collect = () => collectTranslationBlocks(root, {
       ...options,
       isActiveSource: options.isActiveSource ?? ((element) => this.renderer?.hasRecord?.(element) ?? false),
-      isCurrentPresentation: (element) => this.renderer?.isCurrentPresentation(element, this.settings.targetLanguage)
+      isCurrentPresentation: (element) => this.renderer?.isCurrentPresentation(element, this.settings.targetLanguage),
+      onCurrentSource: (element) => this.renderer?.reconcileSourcePosition(element)
     });
     const blocks = this.renderer ? this.renderer.withSiteVisibility(root, collect, true) : collect();
     for (const block of blocks) {
@@ -681,26 +682,41 @@ export class PageSession {
           [...record.addedNodes, ...record.removedNodes].every((node) => node.tagName === 'TITLE')) continue;
       if (mutationTarget?.closest?.('[data-translight-generated="true"]')) continue;
       if (record.type === 'childList') {
-        const hasRelevantAddedNodes = Array.from(record.addedNodes ?? [])
-          .some((node) => !isGeneratedMutationNode(node));
-        const hasRelevantRemovedNodes = Array.from(record.removedNodes ?? [])
-          .some((node) => !isGeneratedMutationNode(node));
-        const hasGeneratedRemovedNodes = Array.from(record.removedNodes ?? [])
-          .some((node) => isGeneratedMutationNode(node) ||
-            node?.querySelector?.(GENERATED_NODE_SELECTOR));
-        if (hasGeneratedRemovedNodes) {
-          for (const node of record.removedNodes ?? []) addRemovedTranslationRecovery(node);
+        const added = Array.from(record.addedNodes ?? []).filter((node) => !isGeneratedMutationNode(node));
+        const removed = [];
+        for (const node of record.removedNodes ?? []) {
+          const generated = isGeneratedMutationNode(node);
+          if (!generated) removed.push(node);
+          // A node reconnected in this batch has moved. Neither that source
+          // nor its attached label needs missing-node recovery.
+          if (node.isConnected) continue;
+          if (!generated) needsRecordCleanup = true;
+          if (generated || node.querySelector?.(GENERATED_NODE_SELECTOR)) addRemovedTranslationRecovery(node);
         }
-        if (!hasRelevantAddedNodes && !hasRelevantRemovedNodes) continue;
+        if (!added.length && !removed.length) continue;
         hasRelevantMutation = true;
-        needsRecordCleanup ||= hasRelevantRemovedNodes;
         const changedBlock = getClosestBlock(record.target);
-        addMutationRoot(changedBlock);
-        addTargetedRecovery(changedBlock);
-        addTargetedSourceRestore(changedBlock);
-        for (const node of record.addedNodes ?? []) {
-          if (node?.nodeType !== 1 || isGeneratedMutationNode(node)) continue;
-          addMutationRoot(node);
+        // Moving a whole translated block does not edit the direct text of
+        // an untranslated container. Avoid recollecting all of its siblings.
+        const movedBlocksOnly = changedBlock?.matches('div,section') && !this.renderer?.hasRecord(changedBlock) &&
+          [...removed, ...added].every((node) =>
+            node.isConnected && this.renderer?.hasRecord(node) && node.matches(BLOCK_SELECTOR));
+        if (!movedBlocksOnly) {
+          addMutationRoot(changedBlock);
+          addTargetedRecovery(changedBlock);
+          addTargetedSourceRestore(changedBlock);
+        }
+        // Inserting next to another source can split its pair, in either order.
+        const {previousSibling, nextSibling} = record;
+        if (added.length && previousSibling && nextSibling) {
+          if (this.renderer?.getRecordForTranslation(nextSibling)?.element === previousSibling) {
+            addMutationRoot(previousSibling);
+          } else if (this.renderer?.getRecordForTranslation(previousSibling)?.element === nextSibling) {
+            addMutationRoot(nextSibling);
+          }
+        }
+        for (const node of added) {
+          if (node.nodeType === 1) addMutationRoot(node);
         }
         continue;
       }

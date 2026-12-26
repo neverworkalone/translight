@@ -870,7 +870,10 @@ function markPendingSource(element, sourceHash) {
 
 export function collectTranslationBlocks(
   root = globalThis.document?.body,
-  {targetLanguage = 'ko', onExcluded, onHidden, splitSegments = true, isActiveSource, isCurrentPresentation} = {}
+  {
+    targetLanguage = 'ko', onExcluded, onHidden, splitSegments = true,
+    isActiveSource, isCurrentPresentation, onCurrentSource
+  } = {}
 ) {
   if (!root || typeof root.querySelectorAll !== 'function') return [];
 
@@ -989,7 +992,10 @@ export function collectTranslationBlocks(
     if (hasNestedBlocks && !directText) return;
 
     const text = hasNestedBlocks ? directText : normalizeSourceText(textFromNode(element, element));
-    if (isExistingSource && matchesPresentation(element, text)) return;
+    if (isExistingSource && matchesPresentation(element, text)) {
+      onCurrentSource?.(element);
+      return;
+    }
     const segmentationText = hasNestedBlocks ? directText : text;
     const navigationOptions = hasNestedBlocks ? {directContentOnly: true} : undefined;
     if (allowSegmentation && segmentationText && !isNavigationLike(element, segmentationText, navigationOptions)) {
@@ -1008,7 +1014,10 @@ export function collectTranslationBlocks(
       return;
     }
     const sourceHash = hashSourceText(text);
-    if (isExistingSource && !markPendingSource(element, sourceHash)) return;
+    if (isExistingSource && !markPendingSource(element, sourceHash)) {
+      onCurrentSource?.(element);
+      return;
+    }
 
     blocks.push({
       element,

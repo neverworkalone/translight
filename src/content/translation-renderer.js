@@ -99,6 +99,10 @@ function isGridLayoutPlacement(placement) {
     placement?.kind === GRID_LAYOUT_EXTERNAL_PLACEMENT;
 }
 
+function hasMovedSource(record) {
+  return record.placementParent !== record.element.parentElement && !isTableLinkedPlacement(record.placement);
+}
+
 function isSiblingPlacement(placement) {
   return placement === 'sibling' || placement === 'sibling-before';
 }
@@ -2022,6 +2026,39 @@ export class TranslationRenderer {
     for (const record of this.records.values()) this.applyRecordPresentation(record);
   }
 
+  reconcileSourcePosition(element) {
+    const record = this.recordsByElement.get(element);
+    if (!record) return;
+    if (hasMovedSource(record)) {
+      // Leave detached labels to the bounded recovery path or a mode switch.
+      if (record.translation.isConnected) {
+        this.relocateRecord(record);
+      } else {
+        this.unobserveSourceLayout(record);
+        record.placementParent = null;
+      }
+      return;
+    }
+    // In-place reordering can separate siblings without disconnecting either
+    // one. Grouped placements have their own anchors and ordering rules.
+    if (!record.translation.isConnected ||
+        !(isSiblingPlacement(record.placement) || record.placement === 'inside')) return;
+    if (record.fallbackMode === TRANSLATION_MODES.TRANSLATION_ORIGINAL) {
+      this.placeTranslationBeforeSource(record);
+    } else {
+      restorePlacement(record);
+    }
+  }
+
+  relocateRecord(record) {
+    this.resetPlacement(record);
+    this.observeSourceLayout(record);
+    neutralizeHostTransforms(record.translation, record.element);
+    syncSourceLayout(record);
+    syncSourceTypography(record);
+    syncPsnProfilesOverview(record);
+  }
+
   reconcileGridLayoutPlacement(record) {
     if (!isGridLayoutPlacement(record?.placement)) return false;
     if (record.placement.kind === GRID_LAYOUT_EXTERNAL_PLACEMENT) {
@@ -2030,7 +2067,11 @@ export class TranslationRenderer {
     }
     const desiredKind = desiredGridLayoutPlacementKind(record.element);
     if (desiredKind && gridLayoutPlacementMatches(record, desiredKind)) return false;
+    return this.resetPlacement(record, desiredKind);
+  }
 
+  resetPlacement(record, desiredKind) {
+    record.placementParent = record.element.parentElement;
     const fallbackMode = record.fallbackMode;
     cleanupGridLayoutPlacement(record);
     record.placement = desiredKind === GRID_LAYOUT_ANCHORED_PLACEMENT
@@ -2247,7 +2288,8 @@ export class TranslationRenderer {
       for (const {record, display} of hidden) {
         const {element} = record;
         if (this.recordsByElement.get(element) !== record) continue;
-        if (display) {
+        // Collection can move a live label off the grid that owned this override.
+        if (display && record.placement?.fallbackDisplay === display) {
           element.style.setProperty('display', display.appliedValue, 'important');
           this.rememberGridWrite(element, 'display');
         }
@@ -2569,7 +2611,11 @@ export class TranslationRenderer {
     if (!element || !translation) return;
     const mode = this.presentation.translationMode;
     neutralizeHostTransforms(translation, element);
-    this.reconcileGridLayoutPlacement(record);
+    if (hasMovedSource(record)) {
+      this.resetPlacement(record);
+    } else {
+      this.reconcileGridLayoutPlacement(record);
+    }
     this.observeSourceLayout(record);
     syncSourceLayout(record);
     syncSourceTypography(record);
@@ -2674,6 +2720,7 @@ export class TranslationRenderer {
 
     this.releaseSource(record);
     record.element = replacement;
+    record.placementParent = replacement.parentElement;
     record.originalAttributes = getOriginalAttributes(replacement);
     this.snapshotSourceText(record);
     replacement.setAttribute(SOURCE_ATTRIBUTE, record.sourceId);
@@ -2750,7 +2797,11 @@ export class TranslationRenderer {
           this.applyRecordPresentation(record);
         } else {
           record.recoveryAttempts = (record.recoveryAttempts ?? 0) + 1;
-          restorePlacement(record);
+          if (hasMovedSource(record)) {
+            this.withSiteVisibility(element, () => this.relocateRecord(record));
+          } else {
+            restorePlacement(record);
+          }
         }
         if (record.replaced || record.translation?.isConnected) restored.push(element);
         continue;
@@ -2795,6 +2846,7 @@ export class TranslationRenderer {
         if (previousTableGroup) unregisterTableLinkedRecord(existing);
         existing.mixedContent = nextMixedContent;
         existing.tableLinked = nextTableGroup ? tableLinked : null;
+        existing.placementParent = element.parentElement;
         existing.placement = nextTableGroup
           ? {kind: TABLE_LINKED_PLACEMENT, group: nextTableGroup}
           : insertAtSafeLocation(this, element, existing.translation, nextMixedContent);
@@ -2843,6 +2895,7 @@ export class TranslationRenderer {
       mixedContent: Boolean(mixedContent),
       tableLinked: tableLinkedGroup ? tableLinked : null,
       placement: null,
+      placementParent: element.parentElement,
       originalAttributes: getOriginalAttributes(element),
       sourceTextNodes,
       originalTextNodeValues: snapshotTextNodes(sourceTextNodes),
