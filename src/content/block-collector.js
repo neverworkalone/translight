@@ -845,6 +845,19 @@ function hasNonSegmentBlockDescendant(element, candidateSet, descendantIndex) {
   );
 }
 
+function markPendingSource(element, sourceHash) {
+  const current = element.getAttribute(SOURCE_HASH_ATTRIBUTE);
+  if (!current) return false;
+  const pending = element.getAttribute(PENDING_SOURCE_HASH_ATTRIBUTE);
+  if (current === sourceHash) {
+    // The source can revert while a newer translation is still in flight.
+    if (pending) element.removeAttribute(PENDING_SOURCE_HASH_ATTRIBUTE);
+    return false;
+  }
+  if (pending !== sourceHash) element.setAttribute(PENDING_SOURCE_HASH_ATTRIBUTE, sourceHash);
+  return true;
+}
+
 export function collectTranslationBlocks(
   root = globalThis.document?.body,
   {targetLanguage = 'ko', onExcluded, onHidden, splitSegments = true, isActiveSource, isCurrentPresentation} = {}
@@ -929,9 +942,7 @@ export function collectTranslationBlocks(
         }
 
         const itemSourceHash = hashSourceText(itemText);
-        if (itemIsExistingSource && !item.getAttribute(SOURCE_HASH_ATTRIBUTE)) continue;
-        if (itemIsExistingSource && item.getAttribute(SOURCE_HASH_ATTRIBUTE) === itemSourceHash) continue;
-        if (itemIsExistingSource) item.setAttribute(PENDING_SOURCE_HASH_ATTRIBUTE, itemSourceHash);
+        if (itemIsExistingSource && !markPendingSource(item, itemSourceHash)) continue;
 
         linkedBlocks.push({
           element: item,
@@ -977,9 +988,7 @@ export function collectTranslationBlocks(
       return;
     }
     const sourceHash = hashSourceText(text);
-    if (isExistingSource && !element.getAttribute(SOURCE_HASH_ATTRIBUTE)) return;
-    if (isExistingSource && element.getAttribute(SOURCE_HASH_ATTRIBUTE) === sourceHash) return;
-    if (isExistingSource) element.setAttribute(PENDING_SOURCE_HASH_ATTRIBUTE, sourceHash);
+    if (isExistingSource && !markPendingSource(element, sourceHash)) return;
 
     blocks.push({
       element,

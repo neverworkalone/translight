@@ -2621,6 +2621,11 @@ export class TranslationRenderer {
   getRecoveryState(record, targetLanguage = 'ko') {
     if (!record || record.replaced) return 'not-recoverable';
     if (!record.element?.isConnected) return 'disconnected';
+    // While a replacement is detached for a pending edit, retain the
+    // original result in case the site reverts the edit.
+    if (record.translationSuppressed && record.element.hasAttribute(PENDING_SOURCE_HASH_ATTRIBUTE)) {
+      return 'not-recoverable';
+    }
     const connectedTranslation = this.getConnectedTranslation(record);
     if (connectedTranslation) {
       record.translation = connectedTranslation;
@@ -2641,7 +2646,9 @@ export class TranslationRenderer {
     }
     if (hasNestedBlocks(record.element) !== Boolean(record.mixedContent)) return 'changed';
     record.sourceTextNodes = sourceTextNodes;
-    if ((record.recoveryAttempts ?? 0) >= MAX_RECOVERY_ATTEMPTS) return 'exhausted';
+    if (!record.translationSuppressed && (record.recoveryAttempts ?? 0) >= MAX_RECOVERY_ATTEMPTS) {
+      return 'exhausted';
+    }
     return 'ready';
   }
 
@@ -2665,9 +2672,13 @@ export class TranslationRenderer {
       const state = this.getRecoveryState(record, targetLanguage);
       if (state === 'connected') continue;
       if (state === 'ready') {
-        record.recoveryAttempts = (record.recoveryAttempts ?? 0) + 1;
-        restorePlacement(record);
-        if (record.translation?.isConnected) restored.push(element);
+        if (record.translationSuppressed) {
+          this.applyRecordPresentation(record);
+        } else {
+          record.recoveryAttempts = (record.recoveryAttempts ?? 0) + 1;
+          restorePlacement(record);
+        }
+        if (record.replaced || record.translation?.isConnected) restored.push(element);
         continue;
       }
       if (state === 'invalid' || state === 'changed') invalid.push(element);
@@ -2701,7 +2712,7 @@ export class TranslationRenderer {
       existing.translation.setAttribute(SOURCE_ATTRIBUTE, sourceId);
       const nextMixedContent = Boolean(mixedContent);
       const sourceChanged = Boolean(sourceHash && sourceHash !== existing.sourceHash) || Boolean(pendingHash);
-      const previousTableGroup = existing.placement?.group;
+      const previousTableGroup = existing.placement?.group ?? null;
       const structureChanged = existing.mixedContent !== nextMixedContent ||
         previousTableGroup !== nextTableGroup;
       if (structureChanged) {
@@ -2721,7 +2732,6 @@ export class TranslationRenderer {
         this.refreshOriginalSnapshot(existing, text);
       }
       existing.translatedText = String(translatedText ?? '');
-      setTranslationText(existing.translation, translatedText);
       if (sourceChanged || structureChanged) {
         existing.sourceHash = hashSourceText(existing.originalText);
       } else {

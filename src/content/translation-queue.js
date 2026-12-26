@@ -75,6 +75,10 @@ export function prioritizeBlocks(blocks, options = {}) {
     .map(({block}) => block);
 }
 
+function sourceVersion(block) {
+  return `${block.routeGeneration ?? 0}\u0000${block.text}`;
+}
+
 function blockKey(block) {
   return `${block?.routeGeneration ?? 0}\u0000${block?.sourceId ?? ''}\u0000${block?.text ?? ''}`;
 }
@@ -125,7 +129,7 @@ export class TranslationQueue {
     this.pending = [];
     this.active = 0;
     this.seen = new Set();
-    this.seenOrder = [];
+    this.scheduled = new WeakMap();
     this.inFlight = new Map();
     this.cancelled = false;
     this.idleResolvers = [];
@@ -174,11 +178,7 @@ export class TranslationQueue {
       const key = blockKey(block);
       if (this.seen.has(key)) continue;
       this.seen.add(key);
-      this.seenOrder.push(key);
-      while (this.seenOrder.length > this.seenLimit) {
-        const oldest = this.seenOrder.shift();
-        this.seen.delete(oldest);
-      }
+      trimCache(this.seen, this.seenLimit);
       candidates.push(block);
     }
 
@@ -188,7 +188,7 @@ export class TranslationQueue {
     if (this.pending.length > this.pendingLimit) {
       const dropped = this.pending.slice(this.pendingLimit);
       this.pending = this.pending.slice(0, this.pendingLimit);
-      for (const block of dropped) this.forgetSeen(blockKey(block));
+      for (const block of dropped) this.release(block);
     }
     this.pump();
     return this.whenIdle();
@@ -198,9 +198,28 @@ export class TranslationQueue {
     return this.enqueue(blocks);
   }
 
+  isScheduled(block) {
+    return this.scheduled.get(block.element)?.has(sourceVersion(block)) ?? false;
+  }
+
   enqueueAll(blocks = []) {
+    if (this.cancelled || !this.isCurrent()) return this.whenIdle();
+    // Reserve before chaining batches. A rescan can find the same element
+    // before its first result has even assigned a stable source id.
+    const reserved = [];
+    for (const block of blocks) {
+      if (!block?.element || !block.text) continue;
+      const versions = this.scheduled.get(block.element) ?? new Set();
+      const version = sourceVersion(block);
+      if (versions.has(version)) continue;
+      versions.add(version);
+      this.scheduled.set(block.element, versions);
+      reserved.push(block);
+    }
+    if (!reserved.length) return this.batchChain;
     const task = this.batchChain.then(async () => {
-      let remaining = prioritizeBlocks(Array.from(blocks), this.currentPriorityOptions());
+      if (this.cancelled || !this.isCurrent()) return;
+      let remaining = prioritizeBlocks(reserved, this.currentPriorityOptions());
       let version = this.viewportVersion;
       const attempted = new Set();
       while (!this.cancelled && this.isCurrent() && remaining.length) {
@@ -297,10 +316,12 @@ export class TranslationQueue {
     this.priorityDirty = false;
   }
 
-  forgetSeen(key) {
-    if (!this.seen.delete(key)) return;
-    const index = this.seenOrder.indexOf(key);
-    if (index !== -1) this.seenOrder.splice(index, 1);
+  release(block) {
+    // Only pending and active work is a duplicate. Completed translations
+    // remain reusable through the text cache when a source changes back.
+    this.seen.delete(blockKey(block));
+    const versions = this.scheduled.get(block.element);
+    if (versions?.delete(sourceVersion(block)) && !versions.size) this.scheduled.delete(block.element);
   }
 
   cancel() {
@@ -313,7 +334,7 @@ export class TranslationQueue {
     this.detachAbortListener();
     this.pending.length = 0;
     this.seen.clear();
-    this.seenOrder.length = 0;
+    this.scheduled = new WeakMap();
     this.inFlight.clear();
     this.priorityRectCache.clear();
     this.cancelCacheResultYield();
@@ -375,6 +396,7 @@ export class TranslationQueue {
       const block = this.pending.shift();
       this.active += 1;
       void this.process(block).finally(() => {
+        this.release(block);
         this.active -= 1;
         if (this.isIdle()) {
           for (const resolve of this.idleResolvers.splice(0)) resolve();
@@ -427,7 +449,6 @@ export class TranslationQueue {
       if (this.isCurrent() && !this.cancelled) this.onResult(block, normalized, {fromCache: false});
     } catch (error) {
       if (this.cancelled || !this.isCurrent() || error?.code === 'CANCELLED') return;
-      this.forgetSeen(blockKey(block));
       this.onError(error, block);
     }
   }
