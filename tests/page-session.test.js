@@ -3208,6 +3208,54 @@ describe('PageSession', () => {
     expect(document.body.innerHTML).toBe(markup);
   });
 
+  it.each([false, true])('preserves delegated clicks on reordered link wrappers (shared content=%s)', async (shared) => {
+    const markup = '<p lang="en">Please review <span id="one">' + (shared ? 'section ' : '') +
+      '<a href="/a">alpha</a></span> and <span id="two"><a href="/b">beta</a></span> before continuing.</p>';
+    document.body.innerHTML = markup;
+    const source = document.querySelector('p');
+    const [one, two] = source.querySelectorAll('span');
+    const [alpha, beta] = source.querySelectorAll('a');
+    const events = [];
+    for (const wrapper of [one, two]) {
+      wrapper.addEventListener('click', (event) => {
+        event.preventDefault();
+        events.push([wrapper.id, event.target.closest('a').getAttribute('href')]);
+      });
+    }
+    const sentence = '계속하기 전에 베타와 알파를 확인하세요.';
+    const answers = new Map([[source.textContent, sentence], ['alpha', '알파'], ['beta', '베타']]);
+    const session = new PageSession({
+      generation: 78, document, provider: makeProvider({translate: async (text) => answers.get(text)}),
+      settings: {translationMode: 'translation-only', translatePageTitle: false}
+    });
+    const checkClicks = () => {
+      events.length = 0;
+      alpha.click();
+      beta.click();
+      expect(events).toEqual([['one', '/a'], ['two', '/b']]);
+      expect(alpha.parentNode).toBe(one);
+      expect(beta.parentNode).toBe(two);
+    };
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      await vi.advanceTimersByTimeAsync(600);
+      checkClicks();
+      expect(source.textContent).toBe(shared ? sentence + 'alpha beta' : sentence);
+      expect(source.querySelector('a')).toBe(shared ? alpha : beta);
+      expect(alpha.textContent).toBe(shared ? 'alpha' : '알파');
+      expect(beta.textContent).toBe(shared ? 'beta' : '베타');
+      session.stop();
+      expect(document.body.innerHTML).toBe(markup);
+      expect(source.querySelector('a')).toBe(alpha);
+      checkClicks();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('matches reordered links including nested emphasis and restores their live nodes', async () => {
     const markup = '<p lang="en">Please review <a href="/rules">the rules</a> and ' +
       '<a href="/privacy">the <em>privacy policy</em></a> before continuing.</p>';

@@ -9,21 +9,33 @@ export function clearInlineLinks(record) {
 
   // Never pull a link back from a new location chosen by the site. Check
   // every destination before moving anything back into the original slots.
-  const owned = layout.moves.filter(({anchor, destination, origin}) =>
-    destination.previousSibling === anchor && origin.parentNode &&
+  const owned = layout.moves.filter(({branch, destination, origin}) =>
+    destination.previousSibling === branch && origin.parentNode === destination.parentNode &&
     record.element.contains(origin) && record.element.contains(destination)
   );
-  for (const {anchor, origin} of owned) renderer.moveReplacementNode(anchor, origin.parentNode, origin);
+  for (const {branch, origin} of owned) renderer.moveReplacementNode(branch, origin.parentNode, origin);
   for (const {origin} of layout.moves) renderer.moveReplacementNode(origin, null);
   record.linkLayout = null;
 }
 
-function positionLinks(record, ordered, layout) {
+// Move only whole sibling branches. Leaving an anchor's wrapper behind
+// changes the site's delegated event path, even if the anchor itself survives.
+function linkBranch(anchor, element) {
+  let branch = anchor;
+  while (branch.parentNode !== element && !branch.previousSibling && !branch.nextSibling) {
+    branch = branch.parentNode;
+  }
+  return branch;
+}
+
+function positionLinks(record, layout, branches) {
+  const {ordered} = layout;
   const {renderer, inlineLinks, sourceTextNodes} = record;
   const markers = inlineLinks.map((link, i) => {
     if (link === ordered[i]) return null;
+    const branch = branches.get(link);
     const marker = renderer.document.createComment('translight-link');
-    renderer.moveReplacementNode(marker, link.anchor.parentNode, link.anchor.nextSibling);
+    renderer.moveReplacementNode(marker, branch.parentNode, branch.nextSibling);
     return marker;
   });
   if (!markers.some(Boolean)) return;
@@ -35,9 +47,9 @@ function positionLinks(record, ordered, layout) {
   for (const [index, link] of ordered.entries()) {
     const destination = markers[index];
     if (!destination) continue;
-    const {anchor} = link;
-    renderer.moveReplacementNode(anchor, destination.parentNode, destination);
-    layout.moves.push({anchor, origin: origins.get(link), destination});
+    const branch = branches.get(link);
+    renderer.moveReplacementNode(branch, destination.parentNode, destination);
+    layout.moves.push({branch, origin: origins.get(link), destination});
     while (cursor < inlineLinks[index].start) indices.push(cursor++);
     for (let i = link.start; i < link.end; i++) indices.push(i);
     cursor = inlineLinks[index].end;
@@ -62,9 +74,7 @@ export function displayInlineLinks(record, ranges) {
     }
   }
   if (record.linkLayout && !byStart.size) return;
-  clearInlineLinks(record);
   const layout = {generated: [], moves: [], ordered: []};
-  record.linkLayout = layout;
   const gaps = [];
   let cursor = 0;
   for (let i = 0; i < translatedText.length; i++) {
@@ -75,7 +85,15 @@ export function displayInlineLinks(record, ranges) {
     cursor = match.end;
   }
   for (const link of unmatched) layout.ordered.push(link);
-  positionLinks(record, layout.ordered, layout);
+  const branches = new Map(inlineLinks.map((link) => [link, linkBranch(link.anchor, record.element)]));
+  // A wrapper with other site content cannot safely be moved. Keep the
+  // sentence and original links already displayed while labels were pending.
+  if (layout.ordered.some((link, i) =>
+    branches.get(link).parentNode !== branches.get(inlineLinks[i]).parentNode
+  )) return;
+  clearInlineLinks(record);
+  record.linkLayout = layout;
+  positionLinks(record, layout, branches);
   const insert = (parent, reference, text) => {
     if (text === '') return;
     const node = renderer.document.createElement(text == null ? 'br' : 'span');
@@ -89,11 +107,8 @@ export function displayInlineLinks(record, ranges) {
   // anchor. Resolve both edges before inserting anything into that branch.
   const tail = translatedText.slice(cursor);
   let previousEnd = 0;
-  for (const [i, {anchor}] of layout.ordered.entries()) {
-    let edge = anchor;
-    while (edge.parentNode !== record.element && !edge.previousSibling && !edge.nextSibling) {
-      edge = edge.parentNode;
-    }
+  for (const [i, link] of layout.ordered.entries()) {
+    const edge = branches.get(link);
     const {start, end} = inlineLinks[i];
     const gap = i === gaps.length ? tail : gaps[i] ?? ' ';
     // Reuse a direct Text in this slot when possible. The link occupying
@@ -105,7 +120,7 @@ export function displayInlineLinks(record, ranges) {
     if (!unmatched.length && i === inlineLinks.length - 1) {
       if (sourceTextNodes[end]?.parentNode === record.element) values[end] = tail;
       else {
-        const after = layout.moves.find((move) => move.anchor === anchor)?.destination ?? edge;
+        const after = layout.moves.find((move) => move.branch === edge)?.destination ?? edge;
         insert(after.parentNode, after.nextSibling, tail);
       }
     }

@@ -34,7 +34,8 @@ Translation-only mode keeps the full sentence translation. It also translates
 each link label and links its exact, unique occurrence in that sentence, even
 when the order changes. Missing, repeated, overlapping or failed matches keep
 the original links below the sentence, in their original order. This also
-applies while labels are pending. If the sentence itself cannot be translated,
+applies while labels are pending or when reordering would separate a link
+from its site's event handlers. If the sentence itself cannot be translated,
 the original remains available. Plain paragraphs need no extra requests.
 Independently translated table entries and navigation exclusions keep their
 existing behavior.
