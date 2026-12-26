@@ -439,8 +439,10 @@ export class PageSession {
     if (!this.isCurrent() || this.routeDecisionPending ||
         routeGeneration !== this.routeGeneration || !blocks.length) return;
     if (!this.queue) this.createQueue(this.controller?.signal);
-    this.notify('TRANSLATING', {count: blocks.length});
-    await this.queue.enqueueAll(this.tagBlocks(blocks, routeGeneration));
+    const fresh = this.tagBlocks(blocks, routeGeneration).filter((block) => !this.queue.isScheduled(block));
+    if (!fresh.length) return;
+    this.notify('TRANSLATING', {count: fresh.length});
+    await this.queue.enqueueAll(fresh);
     if (!this.isCurrent() || this.routeDecisionPending || routeGeneration !== this.routeGeneration) return;
     this.notify('ACTIVE', {
       count: this.translatedCount + this.failedCount,

@@ -2,6 +2,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { PageSession } from '../src/content/page-session.js';
+import { CACHE_RESULT_BATCH_SIZE } from '../src/content/translation-queue.js';
 import { SEGMENT_SELECTOR } from '../src/content/block-collector.js';
 import { MODEL_STATE } from '../src/translation/model-state.js';
 import { TRANSLATION_MODES } from '../src/settings.js';
@@ -1647,6 +1648,182 @@ describe('PageSession', () => {
     document.body.appendChild(afterStop);
     await wait();
     expect(document.querySelectorAll('translight-translation')).toHaveLength(0);
+  });
+
+  const first = 'First story.';
+  const second = 'Second story.';
+  const stories = {[first]: '첫째 기사입니다.', [second]: '둘째 기사입니다.'};
+
+  it.each([18, 36])('reuses cached stories with bounded work across %i observed edits', async (count) => {
+    document.body.innerHTML = '<main lang="en"><p>First story.</p></main>';
+    const main = document.querySelector('main');
+    const source = main.firstChild;
+    const translate = vi.fn(async (text) => stories[text]);
+    const session = new PageSession({
+      generation: 73, document, observe: true, settings: {translatePageTitle: false},
+      provider: makeProvider({translate})
+    });
+    const writes = [];
+    const observer = new MutationObserver((records) => writes.push(...records));
+    vi.useFakeTimers();
+    let timers;
+    try {
+      await session.start();
+      const translation = source.nextElementSibling;
+      expect(translation.textContent).toBe(stories[first]);
+      const insert = vi.spyOn(session.renderer, 'insert');
+      const collect = vi.spyOn(session, 'collectBlocks');
+      timers = vi.spyOn(globalThis, 'setTimeout');
+      observer.observe(main, {subtree: true, attributes: true, childList: true, characterData: true});
+
+      for (let index = 0; index < count; index += 1) {
+        const text = index % 2 ? first : second;
+        source.firstChild.data = text;
+        await vi.advanceTimersByTimeAsync(500);
+        expect([...main.children].map((node) => node.textContent)).toEqual([text, stories[text]]);
+        expect(source.nextElementSibling).toBe(translation);
+        expect(source.hasAttribute('data-translight-pending-source-hash')).toBe(false);
+        expect(session.queue.isIdle()).toBe(true);
+        expect(session.queue.seen.size).toBe(0);
+        expect(session.queue.inFlight.size).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+      expect(translate.mock.calls.map(([text]) => text)).toEqual([first, second]);
+      expect(insert).toHaveBeenCalledTimes(count);
+      expect(collect).toHaveBeenCalledTimes(count);
+      // One debounce and one recovery per edit, plus bounded warm-cache yields.
+      const yields = Math.floor((count - 2) / CACHE_RESULT_BATCH_SIZE);
+      expect(timers.mock.calls.length).toBeLessThanOrEqual(2 * count + yields);
+      // At most ten attribute mutations, one site edit and one translated
+      // text update per switch. No detach/reinsert of the translation.
+      expect(writes.length).toBeLessThanOrEqual(12 * count);
+      expect(writes.filter(({type}) => type === 'childList')).toHaveLength(count);
+      expect(writes.some(({target}) => target === main)).toBe(false);
+
+      writes.length = 0;
+      timers.mockClear();
+      for (let index = 0; index < count; index += 1) {
+        await session.enqueueBlocks(session.collectBlocks(source));
+      }
+      await vi.advanceTimersByTimeAsync(500);
+      expect(writes).toHaveLength(0);
+      expect(timers).not.toHaveBeenCalled();
+      expect(insert).toHaveBeenCalledTimes(count);
+      expect(translate).toHaveBeenCalledTimes(2);
+      session.stop();
+      expect(main.innerHTML).toBe('<p>First story.</p>');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      timers?.mockRestore();
+      observer.disconnect();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(Object.values(TRANSLATION_MODES))('returns to the first story before a late response in %s', async (translationMode) => {
+    document.body.innerHTML = '<main lang="en"><p>First story.</p></main>';
+    const main = document.querySelector('main');
+    const source = main.firstChild;
+    const late = Promise.withResolvers();
+    const translate = vi.fn(async (text) => text === second ? late.promise : stories[text]);
+    const session = new PageSession({
+      generation: 73, document, observe: true, settings: {translationMode, translatePageTitle: false},
+      provider: makeProvider({translate})
+    });
+    const check = (text) => {
+      const expected = {
+        'original-translation': [text, stories[text]],
+        'translation-original': [stories[text], text],
+        'translation-only': [stories[text]]
+      }[translationMode];
+      expect([...main.children].map((node) => node.textContent)).toEqual(expected);
+      expect(source.hasAttribute('data-translight-pending-source-hash')).toBe(false);
+    };
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      check(first);
+      // Revert both before and after the recovery timer with B still pending.
+      for (const delay of [150, 500]) {
+        source.textContent = second;
+        await vi.advanceTimersByTimeAsync(delay);
+        expect(session.queue.active).toBe(1);
+        const observer = new MutationObserver(() => {});
+        observer.observe(main, {subtree: true, attributes: true, childList: true, characterData: true});
+        const repeated = session.collectBlocks(source);
+        const writes = observer.takeRecords();
+        observer.disconnect();
+        expect(writes).toHaveLength(0);
+        const batch = session.queue.batchChain;
+        void session.enqueueBlocks(repeated);
+        expect(session.queue.batchChain).toBe(batch);
+        source.textContent = first;
+        await vi.advanceTimersByTimeAsync(500);
+        check(first);
+      }
+      late.resolve(stories[second]);
+      await vi.advanceTimersByTimeAsync(500);
+      check(first);
+      source.textContent = second;
+      await vi.advanceTimersByTimeAsync(500);
+      check(second);
+      expect(translate.mock.calls.map(([text]) => text)).toEqual([first, second]);
+      session.stop();
+      expect(main.innerHTML).toBe('<p>Second story.</p>');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      late.resolve(stories[second]);
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('shares a request across elements without queuing repeated scans of pending and active sources', async () => {
+    document.body.innerHTML = '<section lang="en"><p>First story.</p><p>First story.</p><p>First story.</p></section>';
+    const main = document.querySelector('section');
+    const late = Promise.withResolvers();
+    const translate = vi.fn(() => late.promise);
+    const statuses = [];
+    const session = new PageSession({
+      generation: 73, document, concurrency: 2, settings: {translatePageTitle: false},
+      sendStatus: ({status}) => statuses.push(status),
+      provider: makeProvider({translate})
+    });
+    vi.useFakeTimers();
+    try {
+      const run = session.start();
+      await vi.advanceTimersByTimeAsync(0);
+      const {queue} = session;
+      const insert = vi.spyOn(session.renderer, 'insert');
+      const batch = queue.batchChain;
+      const collect = vi.spyOn(session, 'collectBlocks');
+      for (let index = 0; index < 20; index += 1) {
+        main.lang = index % 2 ? 'en' : 'en-US';
+        await vi.advanceTimersByTimeAsync(150);
+      }
+      expect(collect).toHaveBeenCalledTimes(20);
+      expect(queue.active).toBe(2);
+      expect(queue.pending).toHaveLength(1);
+      expect(queue.inFlight.size).toBe(1);
+      expect(queue.batchChain).toBe(batch);
+      expect(statuses.filter((status) => status === 'TRANSLATING')).toHaveLength(1);
+      late.resolve(stories[first]);
+      await run;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(statuses.filter((status) => status === 'ACTIVE')).toHaveLength(1);
+      expect(insert).toHaveBeenCalledTimes(3);
+      expect(translate).toHaveBeenCalledTimes(1);
+      expect([...main.querySelectorAll('p')].map((p) => p.nextElementSibling?.textContent))
+        .toEqual(Array(3).fill(stories[first]));
+      expect(queue.isIdle()).toBe(true);
+      expect(queue.inFlight.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      late.resolve(stories[first]);
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
   });
 
   it('rechecks a block when a SPA appends or removes its text nodes', async () => {
