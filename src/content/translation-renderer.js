@@ -109,9 +109,8 @@ function isSiblingPlacement(placement) {
   return placement === 'sibling' || placement === 'sibling-before';
 }
 
-function hasColumnReverseFlexParent(element) {
-  if (!['flex', 'inline-flex'].includes(getDisplay(element))) return false;
-  return getComputedStyleValue(element, 'flex-direction') === 'column-reverse';
+function hasColumnReverseFlexParent(style) {
+  return ['flex', 'inline-flex'].includes(style?.display) && style.flexDirection === 'column-reverse';
 }
 
 function escapeAttribute(value) {
@@ -257,12 +256,15 @@ function getSourceTypographyElement(record) {
   return typographyElement;
 }
 
-function syncSourceTypography(record) {
+function syncSourceTypography(record, {sourceStyle} = {}) {
   const {translation} = record;
   if (!record?.element || !translation?.style) return;
   const element = getSourceTypographyElement(record);
+  const style = element === record.element && sourceStyle
+    ? sourceStyle
+    : element.ownerDocument.defaultView.getComputedStyle(element);
   for (const property of SOURCE_TYPOGRAPHY_PROPERTIES) {
-    const value = getComputedStyleValue(element, property);
+    const value = getStyleValue(style, property);
     if (value) translation.style.setProperty(property, value, 'important');
     else translation.style.removeProperty(property);
   }
@@ -313,6 +315,7 @@ function getSourceLayoutWidth(element, computedStyle) {
 }
 
 function syncSourceLayout(record, {
+  sourceStyle, parentStyle,
   deferGridReservation = false,
   reservationParents
 } = {}) {
@@ -321,13 +324,15 @@ function syncSourceLayout(record, {
   let isGridOwnedLayout = isGridLayoutPlacement(placement);
   let sourceIsLayout = null;
   if (!isGridOwnedLayout && placement === 'inside') {
-    const parentDisplay = getDisplay(element.parentElement);
+    const parentDisplay = parentStyle?.display ?? getDisplay(element.parentElement);
     if (['grid', 'inline-grid'].includes(parentDisplay)) {
-      isGridOwnedLayout = LAYOUT_DISPLAYS.has(getDisplay(element));
+      isGridOwnedLayout = LAYOUT_DISPLAYS.has(sourceStyle?.display ?? getDisplay(element));
     }
   } else if (!isGridOwnedLayout && isSiblingPlacement(placement)) {
-    sourceIsLayout = LAYOUT_DISPLAYS.has(getDisplay(element));
-    if (sourceIsLayout) isGridOwnedLayout = LAYOUT_DISPLAYS.has(getDisplay(element.parentElement));
+    sourceIsLayout = LAYOUT_DISPLAYS.has(sourceStyle?.display ?? getDisplay(element));
+    if (sourceIsLayout) {
+      isGridOwnedLayout = LAYOUT_DISPLAYS.has(parentStyle?.display ?? getDisplay(element.parentElement));
+    }
   }
   // A layout control that owns a grid cell must not inherit paragraph
   // spacing from the generated-node stylesheet; that spacing would enlarge
@@ -373,7 +378,7 @@ function syncSourceLayout(record, {
   }
 
   const view = element.ownerDocument?.defaultView;
-  const computedStyle = view?.getComputedStyle?.(element);
+  const computedStyle = sourceStyle ?? view?.getComputedStyle?.(element);
   if (!computedStyle) return;
 
   const values = new Map(SOURCE_LAYOUT_PROPERTIES.map((property) => [
@@ -648,15 +653,9 @@ function gridHasSingleRow(parent) {
   return result;
 }
 
-function isGridLayoutSource(element) {
-  if (!LAYOUT_DISPLAYS.has(getDisplay(element))) return false;
-  return ['grid', 'inline-grid'].includes(getDisplay(element.parentElement));
-}
-
-function shouldAnchorGridLayoutSource(element) {
-  if (!isGridLayoutSource(element)) return false;
-  const parent = element.parentElement;
-  return gridHasSingleRow(parent) && !hasHiddenOverflowBetween(element, parent);
+function isGridLayoutSource(element, {sourceStyle, parentStyle} = {}) {
+  return LAYOUT_DISPLAYS.has(sourceStyle?.display ?? getDisplay(element)) &&
+    ['grid', 'inline-grid'].includes(parentStyle?.display ?? getDisplay(element.parentElement));
 }
 
 function matchesGridStyle(style, property, snapshot) {
@@ -1091,16 +1090,15 @@ function gridPlacement(record, kind) {
   return point ? {kind, gridParent, anchor: point.container} : 'sibling';
 }
 
-function shouldInsertInside(element) {
+function shouldInsertInside(element, {sourceStyle, parentStyle}) {
   const tagName = element.tagName?.toLowerCase();
   if (tagName === 'li' || TABLE_CELL_TAGS.has(tagName)) return true;
   // CSS table-cell elements are layout children just like native table cells.
   // Adding a block translation beside one inside the table creates an
   // anonymous table cell and can change the host's column sizing. Keep the
   // generated content in the existing cell instead.
-  if (getDisplay(element) === 'table-cell') return true;
-  if (LAYOUT_DISPLAYS.has(getDisplay(element))) return false;
-  return LAYOUT_DISPLAYS.has(getDisplay(element.parentElement));
+  if (sourceStyle.display === 'table-cell') return true;
+  return !LAYOUT_DISPLAYS.has(sourceStyle.display) && LAYOUT_DISPLAYS.has(parentStyle?.display);
 }
 
 function hasHiddenOverflow(element) {
@@ -1158,17 +1156,14 @@ function collapsedReviewPosition({element, translation}, card, before) {
 // In a plain paragraph either bilingual order can keep the site's Text
 // untouched. Keep the existing replacement policy for inline markup and for
 // paragraphs whose own type or color would change when painted as a sibling.
-function canKeepParagraph({element, sourceTextNodes, replacementWrapper, translation}) {
+function canKeepParagraph({element, sourceTextNodes, replacementWrapper, translation}, {sourceStyle, parentStyle}) {
   if (element.tagName !== 'P' || !element.parentElement || sourceTextNodes.length !== 1) return false;
   const child = replacementWrapper ?? sourceTextNodes[0];
   if (child.parentNode !== element || element.childNodes.length !== 1 + Number(translation.parentNode === element)) {
     return false;
   }
-  const view = element.ownerDocument.defaultView;
-  const source = view.getComputedStyle(element);
-  const parent = view.getComputedStyle(element.parentElement);
-  return !LAYOUT_DISPLAYS.has(source.display) &&
-    ['fontFamily', 'fontWeight', 'fontStyle', 'color'].every((name) => source[name] === parent[name]);
+  return !LAYOUT_DISPLAYS.has(sourceStyle.display) &&
+    ['fontFamily', 'fontWeight', 'fontStyle', 'color'].every((name) => sourceStyle[name] === parentStyle[name]);
 }
 
 function planPresentation(record, presentation) {
@@ -1216,17 +1211,25 @@ function planPlacement(record, {before, translationFirst = false}) {
   if (card) return collapsedReviewPosition(record, card, before);
   if (record.mixedContent) return mixedContentPosition(record, before);
 
-  const kind = desiredGridLayoutPlacementKind(element);
+  // Computed styles are live in Chrome. Share them only within this single
+  // placement and its layout sync, never across a resize or a site mutation.
+  const view = element.ownerDocument.defaultView;
+  const layout = {
+    sourceStyle: view.getComputedStyle(element),
+    parentStyle: element.parentElement && view.getComputedStyle(element.parentElement)
+  };
+  const kind = desiredGridLayoutPlacementKind(element, layout);
   if (kind) {
     const grid = gridPlacement(record, kind);
-    if (isGridLayoutPlacement(grid)) return {placement: grid, before};
+    if (isGridLayoutPlacement(grid)) return {placement: grid, before, layout};
   }
 
   const flipped = hasCounteractingGoogleResultFlip(element);
-  if (flipped || !shouldInsertInside(element)) {
-    const reverse = flipped || hasColumnReverseFlexParent(element.parentElement);
-    const keepParagraph = translationFirst && !reverse && canKeepParagraph(record);
+  if (flipped || !shouldInsertInside(element, layout)) {
+    const reverse = flipped || hasColumnReverseFlexParent(layout.parentStyle);
+    const keepParagraph = translationFirst && !reverse && canKeepParagraph(record, layout);
     return {
+      layout,
       keepParagraph,
       placement: reverse ? 'sibling-before' : 'sibling',
       parent: element.parentNode,
@@ -1235,6 +1238,7 @@ function planPlacement(record, {before, translationFirst = false}) {
   }
   const list = element.tagName === 'LI' && getDirectNestedList(element);
   return {
+    layout,
     placement: list ? 'inside-before-nested-list' : 'inside',
     parent: element,
     reference: before ? element.firstChild : list || null
@@ -1487,7 +1491,8 @@ function collectSourceText(
         if (includeText) textParts.push(child.nodeValue ?? '');
         continue;
       }
-      if (child.nodeType !== 1) continue;
+      // A label already placed inside the source is never part of its range.
+      if (child.nodeType !== 1 || child.localName === TRANSLATION_TAG) continue;
       if (isHidden(child, {includeAncestors: false})) continue;
       // Only this record's highlight spans may bypass their own translate=no.
       if (replacementWrappers?.has(child)) {
@@ -1855,9 +1860,10 @@ function styleText(sessionId, presentation) {
   `;
 }
 
-function desiredGridLayoutPlacementKind(element) {
-  if (!isGridLayoutSource(element)) return null;
-  return shouldAnchorGridLayoutSource(element)
+function desiredGridLayoutPlacementKind(element, layout) {
+  if (!isGridLayoutSource(element, layout)) return null;
+  const parent = element.parentElement;
+  return gridHasSingleRow(parent) && !hasHiddenOverflowBetween(element, parent)
     ? GRID_LAYOUT_ANCHORED_PLACEMENT
     : GRID_LAYOUT_EXTERNAL_PLACEMENT;
 }
@@ -2043,7 +2049,7 @@ export class TranslationRenderer {
     }
   }
 
-  observeSourceLayout(record) {
+  observeSourceLayout(record, {sourceStyle} = {}) {
     if (!this.layoutObserver || !record?.element) return;
     if (record.translationSuppressed) {
       this.unobserveSourceLayout(record);
@@ -2052,7 +2058,7 @@ export class TranslationRenderer {
     const nextTargets = isGridLayoutPlacement(record.placement)
       ? [...new Set([record.element, record.placement.reservationParent,
         record.placement.gridParent, record.placement.anchor].filter(Boolean))]
-      : isSiblingPlacement(record.placement) && !LAYOUT_DISPLAYS.has(getDisplay(record.element))
+      : isSiblingPlacement(record.placement) && !LAYOUT_DISPLAYS.has(sourceStyle?.display ?? getDisplay(record.element))
         ? [record.element, record.element.parentElement].filter(Boolean)
         : [];
     const previousTargets = record.layoutTargets ?? [];
@@ -2542,11 +2548,11 @@ export class TranslationRenderer {
       setTranslationText(translation, plan.text);
     }
     applyPlacement(record, plan);
-    this.observeSourceLayout(record);
+    this.observeSourceLayout(record, plan.layout);
     if (!plan.suppress) {
       neutralizeHostTransforms(translation, element);
-      syncSourceTypography(record);
-      syncSourceLayout(record);
+      syncSourceTypography(record, plan.layout);
+      syncSourceLayout(record, plan.layout);
       syncPsnProfilesOverview(record);
       // With styling off the old plain-text replacement inherited the site's
       // color and font. Do not apply the user's highlight colors in its place.

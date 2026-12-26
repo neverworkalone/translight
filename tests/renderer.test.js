@@ -2723,7 +2723,7 @@ describe('TranslationRenderer', () => {
         translatedText: '번역된 제목'
       });
 
-      expect(getComputedStyleSpy).toHaveBeenCalledTimes(textRunCount + 3);
+      expect(getComputedStyleSpy).toHaveBeenCalledTimes(textRunCount + 2);
     } finally {
       getComputedStyleSpy.mockRestore();
       renderer.removeAll();

@@ -3489,9 +3489,14 @@ describe('PageSession', () => {
           translationMode === 'translation-only' ? 0 : total
         );
         changes.length = 0;
+        styles.mockClear();
+        widths.mockClear();
         session.applySettings({translationMode});
         await vi.advanceTimersByTimeAsync(500);
         expect(changes).toHaveLength(0);
+        // Per set, at most twenty computed styles and one ordinary paragraph width.
+        expect.soft(styles.mock.calls.length, translationMode).toBeLessThanOrEqual(4 * total);
+        expect(widths.mock.calls.length).toBeLessThanOrEqual(count);
       }
       expect(translate).toHaveBeenCalledTimes(5);
       expect(vi.getTimerCount()).toBe(0);
