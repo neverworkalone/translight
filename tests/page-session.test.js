@@ -1692,7 +1692,7 @@ describe('PageSession', () => {
     await run;
   });
 
-  it('applies the route guard to a cache hit as well as a provider response', async () => {
+  it.each([true, false])('guards route changes during a cache lookup (hit=%s)', async (hit) => {
     document.body.innerHTML = '<p id="old">Cached old route.</p>';
     const cached = new Map([['default\u0000Cached old route.', 'ko:Cached old route.']]);
     let session;
@@ -1708,7 +1708,7 @@ describe('PageSession', () => {
         return super.has(key);
       }
     }
-    const translationCache = new RouteChangingCache(cached);
+    const translationCache = new RouteChangingCache(hit ? cached : []);
     const calls = [];
     session = new PageSession({
       generation: 119,
@@ -3135,6 +3135,386 @@ describe('PageSession', () => {
     document.documentElement.removeAttribute('lang');
   });
 
+  it('keeps the live link in the original sentence through both bilingual orders and restart', async () => {
+    const markup = '<p>You can <a href="/terms">read the policy</a> before signing up.</p>';
+    document.body.innerHTML = markup;
+    const source = document.querySelector('p');
+    const original = source.textContent;
+    const link = source.querySelector('a');
+    const text = link.firstChild;
+    const click = vi.fn((event) => event.preventDefault());
+    link.addEventListener('click', click);
+    const translated = '가입하기 전에 정책을 읽어 보세요.';
+    const translate = vi.fn(async () => translated);
+    const session = new PageSession({
+      generation: 78, document, provider: makeProvider({translate}),
+      settings: {translationMode: 'translation-original', translatePageTitle: false}
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      for (const mode of ['translation-original', 'original-translation']) {
+        session.applySettings({translationMode: mode});
+        await vi.advanceTimersByTimeAsync(600);
+        const label = document.querySelector('translight-translation');
+        expect(link.textContent).toBe('read the policy');
+        expect(link.firstChild).toBe(text);
+        expect(link.getAttribute('href')).toBe('/terms');
+        expect(source.querySelector('a')).toBe(link);
+        expect(source.textContent).toBe(original);
+        expect(label.textContent).toBe(translated);
+        expect(label.querySelector('a')).toBeNull();
+        expect([...document.body.children]).toEqual(mode === 'translation-original'
+          ? [label, source] : [source, label]);
+        link.click();
+      }
+      expect(click).toHaveBeenCalledTimes(2);
+      session.stop();
+      expect(document.body.innerHTML).toBe(markup);
+      await session.start();
+      session.applySettings({translationMode: 'translation-original'});
+      await vi.advanceTimersByTimeAsync(600);
+      expect(source.previousSibling.textContent).toBe(translated);
+      expect(link.firstChild).toBe(text);
+      expect(link.textContent).toBe('read the policy');
+      expect(translate.mock.calls.map(([input]) => input)).toEqual([original]);
+      session.stop();
+      expect(document.body.innerHTML).toBe(markup);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps surrounding translation outside the emphasis of an inline link', async () => {
+    const markup = '<p>Before you start, <strong><a href="/guide">read the <em>full guide</em></a></strong> carefully.</p>';
+    document.body.innerHTML = markup;
+    const source = document.querySelector('p');
+    const sentence = '시작하기 전에 전체 안내서를 주의 깊게 읽어 보세요.';
+    const translate = async (text) => text === 'read the full guide' ? '전체 안내서' : sentence;
+    const session = new PageSession({
+      generation: 78, document, provider: makeProvider({translate}),
+      settings: {translationMode: 'translation-only', translatePageTitle: false}
+    });
+    try {
+      await session.start();
+      expect(source.textContent).toBe(sentence);
+      expect(source.querySelector('strong').textContent).toBe('전체 안내서');
+      expect(source.querySelector('a').textContent).toBe('전체 안내서');
+    } finally {
+      session.stop();
+    }
+    expect(document.body.innerHTML).toBe(markup);
+  });
+
+  it.each([false, true])('preserves delegated clicks on reordered link wrappers (shared content=%s)', async (shared) => {
+    const markup = '<p lang="en">Please review <span id="one">' + (shared ? 'section ' : '') +
+      '<a href="/a">alpha</a></span> and <span id="two"><a href="/b">beta</a></span> before continuing.</p>';
+    document.body.innerHTML = markup;
+    const source = document.querySelector('p');
+    const [one, two] = source.querySelectorAll('span');
+    const [alpha, beta] = source.querySelectorAll('a');
+    const events = [];
+    for (const wrapper of [one, two]) {
+      wrapper.addEventListener('click', (event) => {
+        event.preventDefault();
+        events.push([wrapper.id, event.target.closest('a').getAttribute('href')]);
+      });
+    }
+    const sentence = '계속하기 전에 베타와 알파를 확인하세요.';
+    const answers = new Map([[source.textContent, sentence], ['alpha', '알파'], ['beta', '베타']]);
+    const session = new PageSession({
+      generation: 78, document, provider: makeProvider({translate: async (text) => answers.get(text)}),
+      settings: {translationMode: 'translation-only', translatePageTitle: false}
+    });
+    const checkClicks = () => {
+      events.length = 0;
+      alpha.click();
+      beta.click();
+      expect(events).toEqual([['one', '/a'], ['two', '/b']]);
+      expect(alpha.parentNode).toBe(one);
+      expect(beta.parentNode).toBe(two);
+    };
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      await vi.advanceTimersByTimeAsync(600);
+      checkClicks();
+      expect(source.textContent).toBe(shared ? sentence + 'alpha beta' : sentence);
+      expect(source.querySelector('a')).toBe(shared ? alpha : beta);
+      expect(alpha.textContent).toBe(shared ? 'alpha' : '알파');
+      expect(beta.textContent).toBe(shared ? 'beta' : '베타');
+      session.stop();
+      expect(document.body.innerHTML).toBe(markup);
+      expect(source.querySelector('a')).toBe(alpha);
+      checkClicks();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('matches reordered links including nested emphasis and restores their live nodes', async () => {
+    const markup = '<p lang="en">Please review <a href="/rules">the rules</a> and ' +
+      '<a href="/privacy">the <em>privacy policy</em></a> before continuing.</p>';
+    document.body.innerHTML = markup;
+    const source = document.querySelector('p');
+    const [rules, privacy] = source.querySelectorAll('a');
+    const emphasis = privacy.querySelector('em');
+    const click = vi.fn((event) => event.preventDefault());
+    privacy.addEventListener('click', click);
+    const sentence = '계속하기 전에 개인정보 처리방침과 규칙을 확인하세요.';
+    const answers = new Map([[source.textContent, sentence], ['the rules', '규칙'],
+      ['the privacy policy', '개인정보 처리방침']]);
+    const translate = vi.fn(async (text) => answers.get(text));
+    const session = new PageSession({
+      generation: 78, document, provider: makeProvider({translate}),
+      settings: {translationMode: 'translation-only', translatePageTitle: false}
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      await vi.advanceTimersByTimeAsync(600);
+      expect(source.textContent).toBe(sentence);
+      expect(privacy.textContent).toBe('개인정보 처리방침');
+      expect(rules.textContent).toBe('규칙');
+      expect(source.querySelector('a')).toBe(privacy);
+      expect(privacy.getAttribute('href')).toBe('/privacy');
+      privacy.click();
+      expect(click).toHaveBeenCalledOnce();
+      session.applySettings({translationMode: 'translation-original'});
+      expect(source.previousSibling.textContent).toBe(sentence);
+      expect(source.querySelector('a')).toBe(rules);
+      expect(privacy.querySelector('em')).toBe(emphasis);
+      expect(privacy.textContent).toBe('the privacy policy');
+      session.applySettings({translationMode: 'translation-only'});
+      await vi.advanceTimersByTimeAsync(600);
+      expect(privacy.textContent).toBe('개인정보 처리방침');
+      expect(translate.mock.calls.map(([text]) => text)).toEqual([...answers.keys()]);
+      session.stop();
+      expect(document.body.innerHTML).toBe(markup);
+      expect(source.querySelector('a')).toBe(rules);
+      expect(privacy.querySelector('em')).toBe(emphasis);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['missing', '약관', '개인정보', '규칙을 확인하세요.'],
+    ['repeated', '규칙', '개인정보', '규칙과 규칙을 확인하세요.'],
+    ['same range', '규칙', '규칙', '규칙을 확인하세요.'],
+    ['overlapping', '개인정보 처리방침', '처리방침', '개인정보 처리방침을 확인하세요.'],
+    ['empty and failed', '', null, '짧']
+  ])('keeps the full sentence and original fallback links for %s labels', async (_, first, second, sentence) => {
+    const markup = '<p lang="en">Please check <a href="/rules">the rules</a> and ' +
+      '<a href="/privacy">the privacy policy</a> before continuing.</p>';
+    document.body.innerHTML = markup;
+    const source = document.querySelector('p');
+    const [rules, privacy] = source.querySelectorAll('a');
+    const input = source.textContent;
+    const translate = vi.fn(async (text) => {
+      if (text === input) return sentence;
+      if (text === 'the rules') return first;
+      if (second === null) throw new Error('Label unavailable');
+      return second;
+    });
+    const session = new PageSession({
+      generation: 78, document, provider: makeProvider({translate}),
+      settings: {translationMode: 'translation-only', translatePageTitle: false}
+    });
+    try {
+      await session.start();
+      expect(source.textContent).toBe(sentence + 'the rules the privacy policy');
+      expect([...source.querySelectorAll('a')]).toEqual([rules, privacy]);
+      expect(rules.textContent).toBe('the rules');
+      expect(privacy.textContent).toBe('the privacy policy');
+      expect(translate).toHaveBeenCalledTimes(3);
+      expect(session.failedCount).toBe(0);
+    } finally {
+      session.stop();
+    }
+    expect(document.body.innerHTML).toBe(markup);
+  });
+
+  it.each(['href', 'source', 'mode', 'OFF', 'route'])('discards late link results after %s changes', async (change) => {
+    document.body.innerHTML = '<p>You can <a href="/terms">read the policy</a> before signing up.</p>';
+    const source = document.querySelector('p');
+    const link = source.querySelector('a');
+    const input = source.textContent;
+    const sentence = '가입하기 전에 정책을 읽어 보세요.';
+    const late = Promise.withResolvers();
+    const translate = vi.fn(async (text) => text === input ? sentence : late.promise);
+    const session = new PageSession({
+      generation: 78, document, provider: makeProvider({translate}),
+      settings: {translationMode: 'translation-only', translatePageTitle: false}
+    });
+    vi.useFakeTimers();
+    try {
+      const started = session.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(translate.mock.calls.map(([text]) => text)).toEqual([input, 'read the policy']);
+      expect(source.textContent).toBe(sentence + 'read the policy');
+      if (change === 'href') link.href = '/updated';
+      if (change === 'source') link.firstChild.data = 'read the latest policy';
+      if (change === 'mode') session.applySettings({translationMode: 'translation-original'});
+      if (change === 'OFF') session.stop();
+      if (change === 'route') session.beginRouteChange({routeGeneration: 1});
+      late.resolve('정책을 읽어 보세요');
+      await vi.advanceTimersByTimeAsync(1);
+      if (change === 'route') session.applyRouteDecision({routeGeneration: 1, continueTranslation: false});
+      await started;
+      expect(link.textContent).toBe(change === 'source' ? 'read the latest policy' : 'read the policy');
+      expect(link.getAttribute('href')).toBe(change === 'href' ? '/updated' : '/terms');
+      if (change === 'mode') expect(source.previousSibling.textContent).toBe(sentence);
+      session.stop();
+      expect(source.querySelector('a')).toBe(link);
+      expect(source.textContent).toBe(change === 'source' ? input.replace('the policy', 'the latest policy') : input);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      late.resolve('');
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([true, false])('guards retained inline links after route continuation (switch=%s)', async (switchMode) => {
+    document.body.innerHTML = '<p>You can <a href="/terms">read the policy</a> before signing up.</p>';
+    const link = document.querySelector('a');
+    const late = Promise.withResolvers();
+    const sentence = '가입하기 전에 정책을 읽어 보세요.';
+    const translate = vi.fn().mockResolvedValueOnce(sentence).mockReturnValueOnce(late.promise)
+      .mockResolvedValue('정책을 읽어 보세요');
+    const session = new PageSession({
+      generation: 78, document, provider: makeProvider({translate}),
+      settings: {translationMode: 'translation-only', translatePageTitle: false}
+    });
+    vi.useFakeTimers();
+    try {
+      const started = session.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(translate).toHaveBeenCalledTimes(2);
+      session.beginRouteChange({routeGeneration: 1});
+      session.applyRouteDecision({routeGeneration: 1, continueTranslation: true});
+      if (switchMode) session.applySettings({translationMode: 'original-translation'});
+      late.resolve('가입하기');
+      await vi.advanceTimersByTimeAsync(600);
+      await started;
+      expect(translate).toHaveBeenCalledTimes(switchMode ? 2 : 3);
+      expect(link.textContent).toBe(switchMode ? 'read the policy' : '정책을 읽어 보세요');
+    } finally {
+      session.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([16, 32])('bounds observed work for %i reordered inline links', async (count) => {
+    const ids = Array.from({length: count}, (_, i) => String(i).padStart(2, '0'));
+    const parts = ids.map((id) => `<a href="/${id}">rule ${id}</a>`);
+    const markup = `<main lang="en"><p>Check ${parts.join(' before checking ')} today.</p><p>Plain text.</p></main>`;
+    document.body.innerHTML = markup;
+    const main = document.querySelector('main');
+    const source = main.firstChild;
+    const input = source.textContent;
+    const links = [...source.querySelectorAll('a')];
+    const sentence = ids.toReversed().map((id) => '규칙 ' + id).join(', ') + '을 확인하세요.';
+    const translate = vi.fn(async (text) => {
+      if (text === input) return sentence;
+      return text === 'Plain text.' ? '일반 문단입니다.' : text.replace('rule', '규칙');
+    });
+    const session = new PageSession({
+      generation: 78, document, provider: makeProvider({translate}),
+      settings: {translationMode: 'translation-only', translatePageTitle: false}
+    });
+    const writes = [];
+    const observer = new MutationObserver((records) => writes.push(...records));
+    const {get} = Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes');
+    let visits = 0;
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(Node.prototype, 'childNodes', 'get').mockImplementation(function () {
+        const children = get.call(this);
+        visits += children.length;
+        return children;
+      });
+      const elements = vi.spyOn(document, 'createElement');
+      const markers = vi.spyOn(document, 'createComment');
+      const timers = vi.spyOn(globalThis, 'setTimeout');
+      observer.observe(main, {subtree: true, childList: true, characterData: true});
+      await session.start();
+      await vi.advanceTimersByTimeAsync(600);
+      expect(source.textContent).toBe(sentence);
+      expect([...source.querySelectorAll('a')].every((a, i) => a === links[count - i - 1])).toBe(true);
+      expect(main.lastChild.textContent).toBe('일반 문단입니다.');
+      expect(translate).toHaveBeenCalledTimes(count + 2);
+      session.stop();
+      writes.push(...observer.takeRecords());
+      // At most one move per link in each direction, one pass to place
+      // fallback labels and one to apply matches, with no per-link timers.
+      const moves = writes.flatMap(({addedNodes}) => [...addedNodes]).filter((node) => node.localName === 'a');
+      expect(moves.length).toBeLessThanOrEqual(2 * count);
+      expect(writes.length).toBeLessThanOrEqual(18 * count + 12);
+      expect(visits).toBeLessThanOrEqual(32 * count + 32);
+      expect(elements.mock.calls.length + markers.mock.calls.length).toBeLessThanOrEqual(3 * count + 10);
+      expect(timers.mock.calls.length).toBeLessThanOrEqual(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(document.body.innerHTML).toBe(markup);
+    } finally {
+      observer.disconnect();
+      vi.restoreAllMocks();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('shares pending label translations and keeps unmatched links after matched links', async () => {
+    const markup = '<main lang="en"><p>Review <a href="/a">the policy</a> ' +
+      'and then <a href="/b">the rules</a> before joining.</p>' +
+      '<p>Check <a href="/c">the policy</a> before submitting.</p></main>';
+    document.body.innerHTML = markup;
+    const [first, second] = document.querySelectorAll('p');
+    const [policy, rules, other] = document.querySelectorAll('a');
+    const shared = Promise.withResolvers();
+    const answers = new Map([[first.textContent, '가입 전에 규칙을 읽어 보세요.'],
+      [second.textContent, '제출 전에 정책을 읽어 보세요.'], ['the rules', '규칙'], ['the policy', shared.promise]]);
+    let active = 0;
+    let peak = 0;
+    const translate = vi.fn(async (text) => {
+      peak = Math.max(peak, ++active);
+      const value = await answers.get(text);
+      active--;
+      return value;
+    });
+    const session = new PageSession({
+      generation: 78, document, concurrency: 2, provider: makeProvider({translate}),
+      settings: {translationMode: 'translation-only', translatePageTitle: false}
+    });
+    vi.useFakeTimers();
+    try {
+      const started = session.start();
+      await vi.advanceTimersByTimeAsync(1);
+      shared.resolve('정책');
+      await started;
+      await vi.advanceTimersByTimeAsync(600);
+      expect(translate.mock.calls.map(([text]) => text).sort()).toEqual([...answers.keys()].sort());
+      expect(peak).toBeLessThanOrEqual(2);
+      expect(first.textContent).toBe('가입 전에 규칙을 읽어 보세요.the policy');
+      expect(first.querySelector('a')).toBe(rules);
+      expect(rules.textContent).toBe('규칙');
+      expect(policy.textContent).toBe('the policy');
+      expect(other.textContent).toBe('정책');
+      session.stop();
+      expect(document.body.innerHTML).toBe(markup);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('restores the original link and text after a site prepends text immediately before OFF', async () => {
     document.body.innerHTML = '<p>You can <a href="/terms">read the policy</a> before signing up.</p>';
     const source = document.querySelector('p');
@@ -3142,15 +3522,21 @@ describe('PageSession', () => {
     const label = link.firstChild;
     const added = document.createTextNode('Updated: ');
     const translation = '가입하기 전에 정책을 읽어 보세요.';
+    const translate = vi.fn(async (text) => text === 'read the policy' ? '정책을 읽어 보세요' : translation);
     const session = new PageSession({
       generation: 71,
       document,
       settings: {translationMode: 'translation-only', translatePageTitle: false},
-      provider: makeProvider({translate: async () => translation})
+      provider: makeProvider({translate})
     });
 
     await session.start();
     expect(source.textContent).toBe(translation);
+    expect(link.textContent).toBe('정책을 읽어 보세요');
+    expect(link.firstChild).toBe(label);
+    expect(translate.mock.calls.map(([text]) => text)).toEqual([
+      'You can read the policy before signing up.', 'read the policy'
+    ]);
     source.prepend(added);
     session.stop();
 
@@ -3205,7 +3591,7 @@ describe('PageSession', () => {
     }
   });
 
-  it('restores inline source text before retranslation after a replacement update', async () => {
+  it('retranslates the full sentence when a site edits the original link', async () => {
     document.body.innerHTML = '<p id="source">Visit <a href="https://openai.com">OpenAI</a> docs</p>';
     const inputs = [];
     const session = new PageSession({
@@ -3223,28 +3609,30 @@ describe('PageSession', () => {
       })
     });
 
-    await session.start();
     const anchor = document.querySelector('a');
-    const anchorText = anchor.querySelector(
-      '[data-translight-replacement-text="true"]'
-    )?.firstChild ?? anchor.firstChild;
+    const anchorText = anchor.firstChild;
+    await session.start();
+    expect(anchor.firstChild).toBe(anchorText);
     anchorText.data = 'OpenAI team';
+    anchor.href = '/team';
     await wait();
 
     expect(inputs).toContain('Visit OpenAI docs');
     expect(inputs).toContain('Visit OpenAI team docs');
     expect(inputs).not.toContain(expect.stringContaining('ko:Visit OpenAI team docs'));
+    expect(anchor.textContent).toBe('OpenAI team');
+    expect(document.querySelector('translight-translation')?.textContent).toBe('ko:Visit OpenAI team docs');
 
     session.stop();
     expect(document.body.innerHTML).toBe(
-      '<p id="source">Visit <a href="https://openai.com">OpenAI team</a> docs</p>'
+      '<p id="source">Visit <a href="/team">OpenAI team</a> docs</p>'
     );
   });
 
   it.each([
     ['a characterData change', 'characterData'],
     ['a Text-node addition', 'text-addition']
-  ])('restores changed replacement source text before retranslation after %s', async (_label, mutationKind) => {
+  ])('retranslates the original link sentence after %s', async (_label, mutationKind) => {
     document.body.innerHTML = '<p id="source">Visit <a href="https://openai.com">OpenAI</a> docs</p>';
     const inputs = [];
     const session = new PageSession({
@@ -3263,15 +3651,13 @@ describe('PageSession', () => {
       })
     });
 
-    await session.start();
     const anchor = document.querySelector('a');
+    const anchorText = anchor.firstChild;
+    await session.start();
     let mutation;
     if (mutationKind === 'characterData') {
-      const replacementText = anchor.querySelector(
-        '[data-translight-replacement-text="true"]'
-      ).firstChild;
-      replacementText.data = 'OpenAI team';
-      mutation = {type: 'characterData', target: replacementText};
+      anchorText.data = 'OpenAI team';
+      mutation = {type: 'characterData', target: anchorText};
     } else {
       const addedText = document.createTextNode(' team');
       anchor.appendChild(addedText);
@@ -3282,6 +3668,7 @@ describe('PageSession', () => {
 
     expect(inputs).toEqual(['Visit OpenAI docs', 'Visit OpenAI team docs']);
     expect(inputs).not.toContain(expect.stringContaining('ko:'));
+    expect(anchor.textContent).toBe('OpenAI team');
     session.stop({notify: false});
     expect(document.querySelector('#source').textContent).toBe('Visit OpenAI team docs');
   });

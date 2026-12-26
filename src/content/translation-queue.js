@@ -114,6 +114,7 @@ function trimCache(cache, limit) {
 export class TranslationQueue {
   constructor({
     translate,
+    waitForProvider,
     onResult,
     onError,
     concurrency = DEFAULT_QUEUE_CONCURRENCY,
@@ -129,6 +130,7 @@ export class TranslationQueue {
     signal
   } = {}) {
     this.translate = translate ?? (async () => '');
+    this.waitForProvider = waitForProvider;
     this.onResult = onResult ?? (() => {});
     this.onError = onError ?? (() => {});
     this.concurrency = Math.max(1, Math.floor(Number(concurrency) || DEFAULT_QUEUE_CONCURRENCY));
@@ -142,6 +144,8 @@ export class TranslationQueue {
     this.cacheKey = cacheKey;
     this.isCurrent = isCurrent;
     this.pending = [];
+    this.linkGroups = [];
+    this.linkGroupIndex = 0;
     this.active = 0;
     this.seen = new Set();
     this.scheduled = new WeakMap();
@@ -169,7 +173,7 @@ export class TranslationQueue {
   }
 
   isIdle() {
-    return this.pending.length === 0 && this.active === 0;
+    return this.pending.length === 0 && this.linkGroups.length === 0 && this.active === 0;
   }
 
   whenIdle() {
@@ -211,6 +215,33 @@ export class TranslationQueue {
 
   run(blocks = []) {
     return this.enqueue(blocks);
+  }
+
+  // Link labels belong to a sentence that is already visible. They share
+  // the provider slots and cache, but need no independent viewport reads,
+  // source reservations or result notifications.
+  enqueueLinkLabels(labels, isCurrent, complete) {
+    if (this.cancelled || !this.isCurrent() || !isCurrent()) return;
+    if (!labels.length) return complete([]);
+    this.linkGroups.push({labels, isCurrent, complete, index: 0, remaining: labels.length, results: []});
+    this.pump();
+  }
+
+  nextLinkLabel() {
+    while (this.linkGroups.length) {
+      const group = this.linkGroups[this.linkGroupIndex];
+      const current = group.isCurrent();
+      const index = group.index++;
+      if (!current || group.index === group.labels.length) {
+        this.linkGroups[this.linkGroupIndex++] = null;
+        if (this.linkGroupIndex === this.linkGroups.length) {
+          this.linkGroups.length = 0;
+          this.linkGroupIndex = 0;
+        }
+      }
+      if (current) return {text: group.labels[index], linkGroup: group, index};
+    }
+    return null;
   }
 
   isScheduled(block) {
@@ -348,6 +379,8 @@ export class TranslationQueue {
     this.paused = false;
     this.detachAbortListener();
     this.pending.length = 0;
+    this.linkGroups.length = 0;
+    this.linkGroupIndex = 0;
     this.seen.clear();
     this.scheduled = new WeakMap();
     this.inFlight.clear();
@@ -406,12 +439,13 @@ export class TranslationQueue {
 
   pump() {
     while (!this.cancelled && !this.paused && this.isCurrent() &&
-        this.active < this.concurrency && this.pending.length) {
-      this.sortPending();
-      const block = this.pending.shift();
+        this.active < this.concurrency) {
+      if (this.pending.length) this.sortPending();
+      const block = this.pending.shift() ?? this.nextLinkLabel();
+      if (!block) break;
       this.active += 1;
       void this.process(block).finally(() => {
-        this.release(block);
+        if (!block.linkGroup) this.release(block);
         this.active -= 1;
         if (this.isIdle()) {
           for (const resolve of this.idleResolvers.splice(0)) resolve();
@@ -428,43 +462,63 @@ export class TranslationQueue {
     }
   }
 
+  async translateUncached(text, cacheKey) {
+    let translationPromise = this.inFlight.get(cacheKey);
+    if (!translationPromise) {
+      translationPromise = Promise.resolve(this.translate(text, {
+        signal: this.signal,
+        queue: this
+      }));
+      this.inFlight.set(cacheKey, translationPromise);
+    }
+    let translatedText;
+    try {
+      translatedText = await translationPromise;
+    } finally {
+      if (this.inFlight.get(cacheKey) === translationPromise) this.inFlight.delete(cacheKey);
+    }
+    if (this.cancelled || !this.isCurrent() || this.signal?.aborted) return '';
+    const normalized = String(translatedText ?? '').trim();
+    if (normalized) {
+      this.cache.set(cacheKey, normalized);
+      trimCache(this.cache, this.cacheLimit);
+    }
+    return normalized;
+  }
+
   async process(block) {
     if (this.cancelled || !this.isCurrent() || this.signal?.aborted) return;
     const text = String(block.text);
     const cacheKey = this.cacheKey(text);
-
+    const {linkGroup} = block;
+    let value = '';
     try {
-      if (this.cache.has(cacheKey)) {
-        const cachedValue = this.cache.get(cacheKey);
+      const fromCache = this.cache.has(cacheKey);
+      if (fromCache) {
+        value = this.cache.get(cacheKey);
         await this.waitForCacheResultSlot();
-        if (this.isCurrent() && !this.cancelled && !this.signal?.aborted) {
-          this.onResult(block, cachedValue, {fromCache: true});
-        }
-        return;
-      }
-      let translationPromise = this.inFlight.get(cacheKey);
-      if (!translationPromise) {
-        translationPromise = Promise.resolve(this.translate(text, {
-          signal: this.signal,
-          queue: this
-        }));
-        this.inFlight.set(cacheKey, translationPromise);
-      }
-      let translatedText;
-      try {
-        translatedText = await translationPromise;
-      } finally {
-        if (this.inFlight.get(cacheKey) === translationPromise) this.inFlight.delete(cacheKey);
+      } else {
+        // The mode or source can change while an old route's native calls
+        // settle. Drop obsolete labels before sharing a provider request.
+        // A synchronous route change during the cache lookup may already
+        // have retired this queue. It must not wait for its own completion.
+        const barrier = !this.cancelled && this.waitForProvider?.();
+        if (barrier) await barrier;
+        if (this.cancelled || !this.isCurrent() || this.signal?.aborted ||
+            (linkGroup && !linkGroup.isCurrent())) return;
+        value = await this.translateUncached(text, cacheKey);
       }
       if (this.cancelled || !this.isCurrent() || this.signal?.aborted) return;
-      const normalized = String(translatedText ?? '').trim();
-      if (!normalized) return;
-      this.cache.set(cacheKey, normalized);
-      trimCache(this.cache, this.cacheLimit);
-      if (this.isCurrent() && !this.cancelled) this.onResult(block, normalized, {fromCache: false});
+      if (!linkGroup && value) this.onResult(block, value, {fromCache});
     } catch (error) {
-      if (this.cancelled || !this.isCurrent() || error?.code === 'CANCELLED') return;
-      this.onError(error, block);
+      if (this.cancelled || !this.isCurrent() || this.signal?.aborted) return;
+      if (!linkGroup && error?.code !== 'CANCELLED') this.onError(error, block);
+    }
+    // A failed or empty label leaves its original link available. Resolve
+    // the sentence once, in source order, even if labels finished out of order.
+    if (linkGroup?.isCurrent()) {
+      linkGroup.results[block.index] = value;
+      if (--linkGroup.remaining === 0) linkGroup.complete(linkGroup.results);
     }
   }
 }

@@ -22,6 +22,24 @@ A Chrome extension for translating English webpages into Korean with Chrome's bu
 - Leave code, preformatted text, and form controls unchanged
 - Remove only the nodes, attributes, and styles added by Translight when translation is stopped
 
+### Inline links in sentences
+
+In either bilingual mode, links stay in the original sentence with their
+original wording and destinations. Translight translates the whole sentence
+once and shows it as plain text before or after the original, in the selected order.
+The same rule applies to multiple links, nested emphasis and very short
+translations.
+
+Translation-only mode keeps the full sentence translation. It also translates
+each link label and links its exact, unique occurrence in that sentence, even
+when the order changes. Missing, repeated, overlapping or failed matches keep
+the original links below the sentence, in their original order. This also
+applies while labels are pending or when reordering would separate a link
+from its site's event handlers. If the sentence itself cannot be translated,
+the original remains available. Plain paragraphs need no extra requests.
+Independently translated table entries and navigation exclusions keep their
+existing behavior.
+
 ## Install
 
 Install the extension from the [Chrome Web Store](https://chromewebstore.google.com/detail/translight-·-빛번역/jhlbnaobbadaagnonlaklpelbaakidll).
