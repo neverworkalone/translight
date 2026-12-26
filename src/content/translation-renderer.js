@@ -1477,6 +1477,15 @@ function setTranslationText(translation, value) {
   translation.textContent = text;
 }
 
+function syncParagraphStyle(record, style) {
+  // An unstyled translation kept before a plain paragraph should inherit
+  // the site's typography just like an unwrapped text replacement.
+  const inherit = record.keepParagraph && style === TRANSLATION_STYLES.NONE;
+  for (const name of ['--translight-text-color', '--translight-font-weight', '--translight-font-style']) {
+    setStyleValue(record.translation.style, name, inherit ? 'inherit' : '');
+  }
+}
+
 function normalizeSourceText(value) {
   return String(value ?? '')
     .replace(/\u00a0/g, ' ')
@@ -2051,11 +2060,49 @@ export class TranslationRenderer {
   }
 
   updatePresentation(settings = {}) {
-    this.presentation = normalizePresentation({...this.presentation, ...settings});
-    this.updateStyleSheet();
+    const previous = this.presentation;
+    const next = normalizePresentation({...previous, ...settings});
+    this.presentation = next;
+    // The stylesheet already contains all display styles. Only these four
+    // values are interpolated; font reflow is observed by the layout observer.
+    if (next.styleColor !== previous.styleColor || next.textColor !== previous.textColor ||
+        next.bold !== previous.bold || next.italic !== previous.italic) {
+      this.updateStyleSheet();
+    }
+    const modeChanged = next.translationMode !== previous.translationMode;
+    const styleChanged = next.displayStyle !== previous.displayStyle &&
+      next.translationMode !== TRANSLATION_MODES.TRANSLATION_ONLY;
+    if (!modeChanged && !styleChanged) return;
+
     const reservationParents = new Set();
-    for (const record of this.records.values()) this.applyRecordPresentation(record, {reservationParents});
+    for (const record of this.records.values()) {
+      if (modeChanged) this.applyRecordPresentation(record, {reservationParents});
+      else this.updateRecordStyle(record, reservationParents);
+    }
     flushGridLayoutReservations(reservationParents);
+  }
+
+  updateRecordStyle(record, reservationParents) {
+    if (record.translationSuppressed) return;
+    const {displayStyle} = this.presentation;
+    if (record.replaced) {
+      // In translation-first replacements the generated label holds the
+      // original. Change only the wrappers around the translated text.
+      if (displayStyle === TRANSLATION_STYLES.NONE) {
+        this.unwrapReplacementText(record);
+      } else if (!record.replacementWrappers.length && this.isCurrentPresentation(record.element)) {
+        for (const index of record.replacementNodeIndices) {
+          this.wrapReplacementText(record, record.sourceTextNodes[index]);
+        }
+      }
+      for (const wrapper of record.replacementWrappers) wrapper.setAttribute(STYLE_ATTRIBUTE, displayStyle);
+    } else {
+      record.translation.setAttribute(STYLE_ATTRIBUTE, displayStyle);
+      if (record.keepParagraph) syncParagraphStyle(record, displayStyle);
+    }
+    // Borders and padding can change the reserved height without changing
+    // the content box watched by ResizeObserver.
+    syncGridLayoutReservation(record, reservationParents);
   }
 
   reconcileSourcePosition(element) {
@@ -2681,6 +2728,7 @@ export class TranslationRenderer {
       }
     }
     const plan = planPresentation(record, this.presentation);
+    record.keepParagraph = plan.keepParagraph;
     const styled = plan.mode === TRANSLATION_MODES.TRANSLATION_ORIGINAL;
     if (!plan.replacement && !plan.inlineLinks) this.restoreSourceText(record);
 
@@ -2697,12 +2745,7 @@ export class TranslationRenderer {
       syncSourceTypography(record, plan.layout);
       syncSourceLayout(record, {...plan.layout, reservationParents});
       syncPsnProfilesOverview(record);
-      // With styling off the old plain-text replacement inherited the site's
-      // color and font. Do not apply the user's highlight colors in its place.
-      const inherit = plan.keepParagraph && plan.style === TRANSLATION_STYLES.NONE;
-      for (const name of ['--translight-text-color', '--translight-font-weight', '--translight-font-style']) {
-        setStyleValue(translation.style, name, inherit ? 'inherit' : '');
-      }
+      syncParagraphStyle(record, plan.style);
     } else {
       syncGridLayoutReservation(record, reservationParents);
     }

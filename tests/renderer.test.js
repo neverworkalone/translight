@@ -1808,7 +1808,8 @@ describe('TranslationRenderer', () => {
       if (!label) return new DOMRect(left, top, width, rowHeight);
       // Descending heights expose repeated maximum scans on release. The
       // fraction distinguishes these comparisons from other Math.max calls.
-      const height = width === 120 ? 72.125 - index : 24.125;
+      const border = element.getAttribute('data-translight-style') === 'solid-border' ? 10 : 0;
+      const height = (width === 120 ? 72.125 - index : 24.125) + border;
       return new DOMRect(left, top + rowHeight, Math.min(width, 300), height);
     };
     const geometry = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function () {
@@ -1857,6 +1858,11 @@ describe('TranslationRenderer', () => {
         element, sourceId: `item-${index}`, translatedText: '여기에 첫 번째 항목의 아주 긴 번역이 표시됩니다.'
       }));
       // Reserve the tallest label, rounded up, on top of the site's 7px.
+      checkBatch(80);
+      // Padding and borders can change the reserved height without a content-box resize.
+      renderer.updatePresentation({displayStyle: 'solid-border'});
+      checkBatch(90);
+      renderer.updatePresentation({displayStyle: 'highlight'});
       checkBatch(80);
       width = 360;
       emit(32);
@@ -2684,7 +2690,9 @@ describe('TranslationRenderer', () => {
       document, sessionId: 'paragraph-type', settings: {translationMode: 'translation-original'}
     });
     const label = renderer.insert({element: source, sourceId: 'paragraph', translatedText: '가나다라마바사'});
-    for (const displayStyle of [TRANSLATION_STYLES.HIGHLIGHT, TRANSLATION_STYLES.NONE]) {
+    const changes = new MutationObserver(() => {});
+    changes.observe(source, {subtree: true, characterData: true});
+    for (const displayStyle of [TRANSLATION_STYLES.HIGHLIGHT, TRANSLATION_STYLES.NONE, TRANSLATION_STYLES.HIGHLIGHT]) {
       renderer.updatePresentation({displayStyle});
       expect(source.textContent).toBe('가나다라마바사');
       expect(source.contains(original)).toBe(true);
@@ -2693,6 +2701,8 @@ describe('TranslationRenderer', () => {
       expect(source.querySelector(`[${REPLACEMENT_TEXT_ATTRIBUTE}]`) !== null)
         .toBe(displayStyle === TRANSLATION_STYLES.HIGHLIGHT);
     }
+    expect(changes.takeRecords()).toHaveLength(0);
+    changes.disconnect();
     renderer.removeAll();
     expect(source.firstChild).toBe(original);
     expect(document.body.innerHTML).toBe('<p id="source">Original text</p>');
