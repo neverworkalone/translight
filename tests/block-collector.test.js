@@ -476,15 +476,25 @@ describe('collectTranslationBlocks', () => {
   });
 
   it('does not re-collect text that the renderer has replaced for presentation', () => {
+    const onExcluded = vi.fn();
     document.body.innerHTML = `
       <p
         data-translight-source-id="source-1"
         data-translight-source-hash="source-hash"
         data-translight-presentation-hash="${hashSourceText('Presented translation')}"
       >Presented translation</p>
+      <p data-translight-source-id="source-2" data-translight-source-hash="original"
+         data-translight-presentation-hash="${hashSourceText('오늘은 좋은 날입니다.')}">오늘은 좋은 날입니다.</p>
+      <table><tr><td>
+        <a data-translight-source-id="source-3" data-translight-source-hash="original"
+           data-translight-presentation-hash="${hashSourceText('첫 번째')}">첫 번째</a>
+        <a data-translight-source-id="source-4" data-translight-source-hash="original"
+           data-translight-presentation-hash="${hashSourceText('두 번째')}">두 번째</a>
+      </td></tr></table>
     `;
 
-    expect(collectTranslationBlocks(document.body)).toEqual([]);
+    expect(collectTranslationBlocks(document.body, {onExcluded})).toEqual([]);
+    expect(onExcluded).not.toHaveBeenCalled();
   });
 
   it('keeps direct parent text when a block child is also present', () => {

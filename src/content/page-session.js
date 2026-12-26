@@ -143,7 +143,8 @@ export class PageSession {
   collectBlocks(root = this.document.body, options = {}) {
     const blocks = collectTranslationBlocks(root, {
       ...options,
-      isActiveSource: options.isActiveSource ?? ((element) => this.renderer?.hasRecord?.(element) ?? false)
+      isActiveSource: options.isActiveSource ?? ((element) => this.renderer?.hasRecord?.(element) ?? false),
+      isCurrentPresentation: (element) => this.renderer?.isCurrentPresentation(element)
     });
     for (const block of blocks) {
       if (block.element?.matches?.(SEGMENT_SELECTOR)) this.segmentWrappers.add(block.element);
@@ -588,6 +589,7 @@ export class PageSession {
   }
 
   handleMutations(records) {
+    const isReplacementWrite = this.renderer?.takeReplacementWrites();
     if (!this.isCurrent() || this.paused) return;
     const routeChanged = this.onDomMutation?.();
     if (routeChanged || this.routeDecisionPending) {
@@ -637,12 +639,15 @@ export class PageSession {
       candidates.push(...(node.querySelectorAll?.(GENERATED_NODE_SELECTOR) ?? []));
       for (const candidate of candidates) {
         const recoveredRecord = this.renderer?.getRecordForTranslation?.(candidate);
-        if (recoveredRecord?.element) targetedRecoveryElements.add(recoveredRecord.element);
+        if (recoveredRecord?.element && !recoveredRecord.translationSuppressed) {
+          targetedRecoveryElements.add(recoveredRecord.element);
+        }
       }
     };
     const isGeneratedMutationNode = (node) =>
       node?.nodeType === 1 && node.matches?.(GENERATED_NODE_SELECTOR);
     for (const record of records) {
+      if (isReplacementWrite?.(record)) continue;
       const mutationTarget = record.target?.nodeType === 1
         ? record.target
         : record.target?.parentElement;
