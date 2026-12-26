@@ -5112,3 +5112,127 @@ describe('Segment processing costs', () => {
     }
   });
 });
+
+describe('Observed collection costs', () => {
+  const translation = '고정된 한국어 번역입니다.';
+  const original = 'This is the first English paragraph.';
+  const filler = '<p>이 문단은 한국어로 작성되어 있습니다.</p>';
+
+  // Measure the production collector separately from queue and renderer reads.
+  function measureCollection(session) {
+    const work = {visits: 0, chars: 0, styles: 0, full: 0, blocks: 0};
+    const visits = vi.spyOn(Element.prototype, 'firstElementChild', 'get');
+    const values = vi.spyOn(Node.prototype, 'nodeValue', 'get');
+    const styles = vi.spyOn(window, 'getComputedStyle');
+    const collect = session.collectBlocks.bind(session);
+    vi.spyOn(session, 'collectBlocks').mockImplementation((root, options) => {
+      for (const spy of [visits, values, styles]) spy.mockClear();
+      const blocks = collect(root, options);
+      if (root === document.body) work.full++;
+      work.visits += visits.mock.calls.length;
+      work.chars += values.mock.results.reduce((sum, {value}) => sum + (value?.length ?? 0), 0);
+      work.styles += styles.mock.calls.length;
+      work.blocks += blocks.length;
+      return blocks;
+    });
+    return work;
+  }
+
+  it.each([80, 160])('stops at the first target before preparing and rereads %i paragraphs afterwards', async (n) => {
+    document.body.innerHTML = `<main><div><p>${original}</p>${filler.repeat(n)}</div></main>`;
+    const first = document.querySelector('p');
+    const last = first.parentElement.lastChild;
+    const latest = 'The latest English story.';
+    const added = 'A new English story.';
+    const translate = vi.fn(async () => translation);
+    const session = new PageSession({
+      generation: 84, document, settings: {translatePageTitle: false},
+      provider: makeProvider({translate, prepare: async () => {
+        first.textContent = latest;
+        last.textContent = added;
+      }})
+    });
+    try {
+      const work = measureCollection(session);
+      const started = session.start();
+      const probe = {...work};
+      await started;
+      expect(translate.mock.calls.map(([text]) => text)).toEqual([latest, added]);
+      expect([first, last].every(p => p.nextSibling.textContent === translation)).toBe(true);
+      // body, main, div, p and at most one additional style read for html.
+      expect.soft(probe.visits).toBeLessThanOrEqual(4);
+      expect.soft(probe.styles).toBeLessThanOrEqual(5);
+      expect.soft(probe.chars).toBeLessThanOrEqual(2 * original.length);
+      expect(work.visits).toBeLessThanOrEqual(n + 8);
+    } finally {
+      vi.restoreAllMocks();
+      session.stop();
+    }
+  });
+
+  it('detects an English segment even when its containing paragraph is mostly Korean', async () => {
+    const html = `<p>한국어 문단은 그대로 둡니다.<br><br>${original}</p>`;
+    document.body.innerHTML = html;
+    const translate = vi.fn(async () => translation);
+    const session = new PageSession({
+      generation: 84, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    try {
+      await session.start();
+      expect(translate.mock.calls.map(([text]) => text)).toEqual([original]);
+      expect(document.querySelector('translight-translation')?.textContent).toBe(translation);
+    } finally {
+      session.stop();
+    }
+    expect(document.body.innerHTML).toBe(html);
+  });
+
+  it.each([
+    ['nested', 32], ['nested', 64], ['independent', 65], ['independent', 130], ['burst', 65]
+  ])('collects %s changes once per revealed paragraph (%i roots)', async (kind, n) => {
+    const nested = kind === 'nested';
+    const changes = Array.from({length: n}, (_, i) =>
+      nested ? `<section hidden><p>English paragraph ${i}.</p>` : `<p hidden>English paragraph ${i}.</p>`
+    ).join('') + (nested ? '</section>'.repeat(n) : '');
+    document.body.innerHTML = `<main><p>${original}</p><article>${changes}</article>${filler.repeat(2 * n)}</main>`;
+    const roots = [...document.querySelectorAll(nested ? 'section' : 'article p')];
+    const sources = [...document.querySelectorAll('article p')];
+    const translate = vi.fn(async () => translation);
+    const session = new PageSession({
+      generation: 84, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      const work = measureCollection(session);
+      const queries = vi.spyOn(document, 'querySelector');
+      const timers = vi.spyOn(globalThis, 'setTimeout');
+      for (const [i, root] of roots.entries()) {
+        if (kind === 'burst' && i && i % 8 === 0) {
+          await vi.advanceTimersByTimeAsync(30);
+          if (i === 32) expect.soft(sources[0].nextSibling?.textContent).toBe(translation);
+        }
+        root.hidden = false;
+      }
+      await vi.advanceTimersByTimeAsync(500);
+      const batches = kind === 'burst' ? 3 : 1;
+      expect(translate).toHaveBeenCalledTimes(n + 1);
+      expect(sources.every(p => p.nextSibling?.textContent === translation)).toBe(true);
+      expect(document.querySelectorAll('translight-translation')).toHaveLength(n + 1);
+      expect.soft(work.full).toBe(0);
+      expect.soft(work.blocks).toBe(n);
+      expect.soft(work.visits).toBeLessThanOrEqual(n * (nested ? 2 : 1));
+      expect.soft(work.chars).toBeLessThanOrEqual(2 * sources.reduce((sum, p) => sum + p.textContent.length, 0));
+      expect.soft(work.styles).toBeLessThanOrEqual(5 * n);
+      expect.soft(queries.mock.calls.filter(([selector]) => selector.includes('#header')).length).toBeLessThanOrEqual(batches);
+      expect.soft(timers.mock.calls.filter(([, delay]) => delay === 100).length).toBeLessThanOrEqual(batches);
+      expect(session.queue.isIdle()).toBe(true);
+      expect(session.pendingMutationRoots.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.restoreAllMocks();
+      session.stop();
+      vi.useRealTimers();
+    }
+  });
+});
