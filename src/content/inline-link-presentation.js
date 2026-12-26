@@ -85,20 +85,31 @@ export function displayInlineLinks(record, ranges) {
     renderer.moveReplacementNode(node, parent, reference);
     layout.generated.push(node);
   };
+  // Place the surrounding text outside any emphasis that wraps only the
+  // anchor. Resolve both edges before inserting anything into that branch.
   const tail = translatedText.slice(cursor);
+  let previousEnd = 0;
   for (const [i, {anchor}] of layout.ordered.entries()) {
-    const parent = anchor.parentNode;
-    if (i === gaps.length) {
-      insert(parent, anchor, tail);
-      insert(parent, anchor, null);
-    } else {
-      insert(parent, anchor, gaps[i] ?? ' ');
+    let edge = anchor;
+    while (edge.parentNode !== record.element && !edge.previousSibling && !edge.nextSibling) {
+      edge = edge.parentNode;
     }
-  }
-  if (!unmatched.length) {
-    const last = layout.ordered.at(-1).anchor;
-    const after = layout.moves.find(({anchor}) => anchor === last)?.destination ?? last;
-    insert(after.parentNode, after.nextSibling, tail);
+    const {start, end} = inlineLinks[i];
+    const gap = i === gaps.length ? tail : gaps[i] ?? ' ';
+    // Reuse a direct Text in this slot when possible. The link occupying
+    // the slot may have come from another part of the sentence.
+    if (previousEnd < start && sourceTextNodes[previousEnd].parentNode === record.element) {
+      values[previousEnd] = gap;
+    } else insert(edge.parentNode, edge, gap);
+    if (i === gaps.length) insert(edge.parentNode, edge, null);
+    if (!unmatched.length && i === inlineLinks.length - 1) {
+      if (sourceTextNodes[end]?.parentNode === record.element) values[end] = tail;
+      else {
+        const after = layout.moves.find((move) => move.anchor === anchor)?.destination ?? edge;
+        insert(after.parentNode, after.nextSibling, tail);
+      }
+    }
+    previousEnd = end;
   }
   for (const [index, node] of sourceTextNodes.entries()) {
     if (node.nodeValue !== values[index]) renderer.setSourceTextNode(node, values[index]);

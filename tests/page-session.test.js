@@ -3187,6 +3187,27 @@ describe('PageSession', () => {
     }
   });
 
+  it('keeps surrounding translation outside the emphasis of an inline link', async () => {
+    const markup = '<p>Before you start, <strong><a href="/guide">read the <em>full guide</em></a></strong> carefully.</p>';
+    document.body.innerHTML = markup;
+    const source = document.querySelector('p');
+    const sentence = '시작하기 전에 전체 안내서를 주의 깊게 읽어 보세요.';
+    const translate = async (text) => text === 'read the full guide' ? '전체 안내서' : sentence;
+    const session = new PageSession({
+      generation: 78, document, provider: makeProvider({translate}),
+      settings: {translationMode: 'translation-only', translatePageTitle: false}
+    });
+    try {
+      await session.start();
+      expect(source.textContent).toBe(sentence);
+      expect(source.querySelector('strong').textContent).toBe('전체 안내서');
+      expect(source.querySelector('a').textContent).toBe('전체 안내서');
+    } finally {
+      session.stop();
+    }
+    expect(document.body.innerHTML).toBe(markup);
+  });
+
   it('matches reordered links including nested emphasis and restores their live nodes', async () => {
     const markup = '<p lang="en">Please review <a href="/rules">the rules</a> and ' +
       '<a href="/privacy">the <em>privacy policy</em></a> before continuing.</p>';
