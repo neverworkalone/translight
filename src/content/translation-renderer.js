@@ -670,15 +670,36 @@ function shouldAnchorGridLayoutSource(element) {
   return gridHasSingleRow(parent) && !hasHiddenOverflowBetween(element, parent);
 }
 
+function matchesGridStyle(style, property, snapshot) {
+  return style.getPropertyValue(property) === snapshot.appliedValue &&
+    style.getPropertyPriority(property) === 'important';
+}
+
+function applyGridStyle(style, property, value, snapshot) {
+  // A shared reservation may be resized or partially released after a site edit.
+  if (snapshot && !matchesGridStyle(style, property, snapshot)) return snapshot;
+  const original = snapshot ?? {
+    value: style.getPropertyValue(property),
+    priority: style.getPropertyPriority(property)
+  };
+  if (original.appliedValue === value) return original;
+  style.setProperty(property, value, 'important');
+  original.appliedValue = style.getPropertyValue(property);
+  return original;
+}
+
+function restoreGridStyle(style, property, snapshot) {
+  if (!snapshot || !matchesGridStyle(style, property, snapshot)) return;
+  if (snapshot.value) style.setProperty(property, snapshot.value, snapshot.priority);
+  else style.removeProperty(property);
+}
+
 function placeGridLayoutTranslation(element, translation) {
   const view = element.ownerDocument?.defaultView;
   const sourcePosition = view?.getComputedStyle?.(element)?.position;
-  const inlinePosition = {
-    value: element.style.getPropertyValue('position'),
-    priority: element.style.getPropertyPriority('position')
-  };
-  const sourcePositionChanged = !sourcePosition || sourcePosition === 'static';
-  if (sourcePositionChanged) element.style.setProperty('position', 'relative', 'important');
+  const inlinePosition = !sourcePosition || sourcePosition === 'static'
+    ? applyGridStyle(element.style, 'position', 'relative')
+    : null;
 
   // Keep the source as the host's direct grid item. The generated label is an
   // absolutely positioned child, so it can be painted below the source
@@ -697,7 +718,6 @@ function placeGridLayoutTranslation(element, translation) {
     kind: GRID_LAYOUT_ANCHORED_PLACEMENT,
     anchor: element,
     reservationParent: element.parentElement,
-    sourcePositionChanged,
     inlinePosition
   };
 }
@@ -1409,21 +1429,10 @@ function updateGridLayoutReservation(parent, entry) {
   for (const height of entry.heights.values()) reservedHeight = Math.max(reservedHeight, height);
   if (reservedHeight > 0) {
     const value = `${entry.baseMarginBottom + Math.ceil(reservedHeight)}px`;
-    if (parent.style.getPropertyValue('margin-bottom') !== value ||
-        parent.style.getPropertyPriority('margin-bottom') !== 'important') {
-      parent.style.setProperty('margin-bottom', value, 'important');
-    }
+    entry.inlineMarginBottom = applyGridStyle(parent.style, 'margin-bottom', value, entry.inlineMarginBottom);
     return;
   }
-  const {value, priority} = entry.inlineMarginBottom;
-  if (value) {
-    if (parent.style.getPropertyValue('margin-bottom') !== value ||
-        parent.style.getPropertyPriority('margin-bottom') !== priority) {
-      parent.style.setProperty('margin-bottom', value, priority);
-    }
-  } else if (parent.style.getPropertyValue('margin-bottom')) {
-    parent.style.removeProperty('margin-bottom');
-  }
+  restoreGridStyle(parent.style, 'margin-bottom', entry.inlineMarginBottom);
   gridLayoutReservations.delete(parent);
 }
 
@@ -1444,10 +1453,7 @@ function syncGridLayoutReservation(record, {defer = false} = {}) {
     entry = {
       heights: new Map(),
       baseMarginBottom: Number.parseFloat(getStyleValue(computedStyle, 'margin-bottom')) || 0,
-      inlineMarginBottom: {
-        value: parent.style.getPropertyValue('margin-bottom'),
-        priority: parent.style.getPropertyPriority('margin-bottom')
-      },
+      inlineMarginBottom: null,
       dirty: true
     };
     gridLayoutReservations.set(parent, entry);
@@ -1472,7 +1478,7 @@ function flushGridLayoutReservations(parents) {
   }
 }
 
-function cleanupGridLayoutPlacement(record) {
+function cleanupGridLayoutPlacement(record, reservationParents) {
   if (!isGridLayoutPlacement(record?.placement)) return;
   const {element, translation} = record;
   if (record.placement.kind === GRID_LAYOUT_EXTERNAL_PLACEMENT) {
@@ -1482,14 +1488,11 @@ function cleanupGridLayoutPlacement(record) {
   }
   translation?.parentNode?.removeChild(translation);
   if (record.placement.kind === GRID_LAYOUT_ANCHORED_PLACEMENT) {
-    syncGridLayoutReservation(record);
+    const parent = syncGridLayoutReservation(record, {defer: Boolean(reservationParents)});
+    if (parent) reservationParents?.add(parent);
+    restoreGridStyle(element.style, 'position', record.placement.inlinePosition);
   }
   restoreGridLayoutFallbackDisplay(record);
-  if (record.placement.kind !== GRID_LAYOUT_ANCHORED_PLACEMENT ||
-      !record.placement.sourcePositionChanged || !element?.style) return;
-  const {value, priority} = record.placement.inlinePosition ?? {};
-  if (value) element.style.setProperty('position', value, priority);
-  else element.style.removeProperty('position');
 }
 
 function preserveGridLayoutFallbackDisplay(record) {
@@ -1499,24 +1502,13 @@ function preserveGridLayoutFallbackDisplay(record) {
       placement.fallbackDisplay) return;
   const display = getDisplay(element);
   if (!display || display === 'none') return;
-  placement.fallbackDisplay = {
-    appliedValue: display,
-    value: element.style.getPropertyValue('display'),
-    priority: element.style.getPropertyPriority('display')
-  };
-  element.style.setProperty('display', display, 'important');
+  placement.fallbackDisplay = applyGridStyle(element.style, 'display', display);
 }
 
 function restoreGridLayoutFallbackDisplay(record) {
   const placement = record?.placement;
-  const element = record?.element;
-  const fallbackDisplay = placement?.fallbackDisplay;
-  if (!fallbackDisplay || !element?.style) return;
-  if (element.style.getPropertyValue('display') === fallbackDisplay.appliedValue &&
-      element.style.getPropertyPriority('display') === 'important') {
-    if (fallbackDisplay.value) element.style.setProperty('display', fallbackDisplay.value, fallbackDisplay.priority);
-    else element.style.removeProperty('display');
-  }
+  if (!placement?.fallbackDisplay) return;
+  restoreGridStyle(record.element.style, 'display', placement.fallbackDisplay);
   placement.fallbackDisplay = null;
 }
 
@@ -1621,8 +1613,8 @@ function distributeReplacementText(text, weights) {
   return parts;
 }
 
-function replacementValuesForNodes(nodes, translatedText) {
-  const shapes = nodes.map((node) => textNodeShape(node.nodeValue));
+function replacementValuesForNodes(originalValues, translatedText) {
+  const shapes = originalValues.map(textNodeShape);
   const replacementNodeIndices = [];
   const weights = [];
   shapes.forEach((shape, index) => {
@@ -2200,10 +2192,11 @@ export class TranslationRenderer {
     this.layoutSyncUsesAnimationFrame = false;
   }
 
-  currentSourceTextNodes(record) {
-    const nodes = collectSourceTextNodes(record.element, record.mixedContent);
+  snapshotSourceText(record, sourceText) {
+    const {nodes, text} = collectSourceText(record.element, record.mixedContent);
     record.sourceTextNodes = nodes;
-    return nodes;
+    record.originalTextNodeValues = snapshotTextNodes(nodes);
+    record.originalText = normalizeSourceText(sourceText ?? text);
   }
 
   isSourceHashCurrent({element, sourceHash, mixedContent = false} = {}) {
@@ -2214,13 +2207,10 @@ export class TranslationRenderer {
     return hashSourceText(sourceText) === sourceHash;
   }
 
-  setSourceTextNodes(nodes, values) {
+  setSourceTextNode(node, value) {
     this.replacementWrites ??= new WeakMap();
-    nodes.forEach((node, index) => {
-      const value = String(values[index] ?? '');
-      this.replacementWrites.set(node, {...this.replacementWrites.get(node), value});
-      node.nodeValue = value;
-    });
+    this.replacementWrites.set(node, {...this.replacementWrites.get(node), value});
+    node.nodeValue = value;
   }
 
   moveReplacementNode(node, parent, before = null) {
@@ -2296,28 +2286,21 @@ export class TranslationRenderer {
     });
     const values = record.presentedTextNodeValues;
     return currentNodes.length === values.length &&
-      currentNodes.every((node, index) => node.nodeValue === values[index]);
+      currentNodes.every((node, index) =>
+        node === record.sourceTextNodes[index] && node.nodeValue === values[index]
+      );
   }
 
   restoreSourceText(record, {onlyIfChanged = false} = {}) {
-    if (!record.replaced) return false;
-    const siteChanged = !this.isCurrentPresentation(record.element);
-    if (onlyIfChanged && !siteChanged) return false;
-    const presentedValues = record.presentedTextNodeValues ?? [record.presentedText ?? record.translatedText];
-    const originalValues = record.originalTextNodeValues ?? [];
-    this.unwrapReplacementText(record);
-    const nodes = collectSourceTextNodes(record.element, record.mixedContent);
-    const restoredValues = nodes.map((node, index) => {
-      if (!siteChanged || (node.nodeValue ?? '') === (presentedValues[index] ?? '')) {
-        return originalValues[index] ?? '';
-      }
-      return node.nodeValue ?? '';
+    if (!record.replaced || (onlyIfChanged && this.isCurrentPresentation(record.element))) return false;
+    // The site can reorder, replace or detach nodes before the observer runs.
+    // Restore only our writes, without inserting any old nodes into the DOM.
+    record.sourceTextNodes.forEach((node, index) => {
+      const original = record.originalTextNodeValues[index];
+      const applied = record.presentedTextNodeValues[index];
+      if (original !== applied && node.nodeValue === applied) this.setSourceTextNode(node, original);
     });
-    this.setSourceTextNodes(nodes, restoredValues);
-    record.sourceTextNodes = nodes;
-    record.originalTextNodeValues = snapshotTextNodes(nodes);
-    const {text} = collectSourceText(record.element, record.mixedContent);
-    record.originalText = normalizeSourceText(text);
+    this.unwrapReplacementText(record);
     record.replaced = false;
     record.presentedText = null;
     record.presentedTextNodeValues = null;
@@ -2325,11 +2308,11 @@ export class TranslationRenderer {
   }
 
   replaceSourceText(record, {styled = false} = {}) {
-    if (record.replaced) this.restoreSourceText(record);
-    this.unwrapReplacementText(record);
-    const nodes = this.currentSourceTextNodes(record);
+    this.restoreSourceText(record);
+    this.snapshotSourceText(record);
+    const nodes = record.sourceTextNodes;
     const {fallback, values: presentedValues, replacementNodeIndices} = replacementValuesForNodes(
-      nodes,
+      record.originalTextNodeValues,
       record.translatedText
     );
     if (fallback) {
@@ -2340,7 +2323,7 @@ export class TranslationRenderer {
       record.replacementNodeIndex = null;
       return false;
     }
-    this.setSourceTextNodes(nodes, presentedValues);
+    nodes.forEach((node, index) => this.setSourceTextNode(node, presentedValues[index]));
     const shouldWrap = styled && this.presentation.displayStyle !== TRANSLATION_STYLES.NONE;
     if (shouldWrap) {
       for (const index of replacementNodeIndices) this.wrapReplacementText(record, nodes[index]);
@@ -2348,7 +2331,7 @@ export class TranslationRenderer {
     record.replaced = true;
     record.replacementNodeIndices = replacementNodeIndices;
     record.replacementNodeIndex = replacementNodeIndices[0] ?? null;
-    record.presentedTextNodeValues = snapshotTextNodes(nodes);
+    record.presentedTextNodeValues = presentedValues;
     record.presentedText = record.presentedTextNodeValues.join('');
     return true;
   }
@@ -2444,7 +2427,8 @@ export class TranslationRenderer {
     const candidates = records ?? this.records.values();
     for (const record of candidates) {
       if (records && this.records.get(record?.sourceId) !== record) continue;
-      if (!record.replaced || !this.restoreSourceText(record, {onlyIfChanged: true})) continue;
+      if (!this.restoreSourceText(record, {onlyIfChanged: true})) continue;
+      this.snapshotSourceText(record);
       detachTranslationForPresentation(record);
       this.clearReplacementAttributes(record);
     }
@@ -2468,13 +2452,8 @@ export class TranslationRenderer {
   }
 
   refreshOriginalSnapshot(record, sourceText) {
-    const wasReplaced = record.replaced;
-    if (wasReplaced) this.restoreSourceText(record);
-
-    const {nodes, text: currentText} = collectSourceText(record.element, record.mixedContent);
-    record.sourceTextNodes = nodes;
-    record.originalTextNodeValues = snapshotTextNodes(nodes);
-    record.originalText = normalizeSourceText(wasReplaced ? currentText : (sourceText ?? currentText));
+    const wasReplaced = this.restoreSourceText(record);
+    this.snapshotSourceText(record, wasReplaced ? undefined : sourceText);
     record.recoveryAttempts = 0;
   }
 
@@ -2526,7 +2505,7 @@ export class TranslationRenderer {
     this.clearFallbackPresentation(record);
     translation.setAttribute(MODE_ATTRIBUTE, mode);
     if (mode === TRANSLATION_MODES.ORIGINAL_TRANSLATION) {
-      this.restoreSourceText(record);
+      if (this.restoreSourceText(record)) this.snapshotSourceText(record);
       translation.setAttribute(ROLE_ATTRIBUTE, ROLE_TRANSLATION);
       translation.setAttribute(STYLE_ATTRIBUTE, this.presentation.displayStyle);
       setTranslationText(translation, record.translatedText);
@@ -2621,20 +2600,21 @@ export class TranslationRenderer {
     });
     if (!replacement) return null;
 
-    const originalAttributes = getOriginalAttributes(replacement);
-    this.unobserveSourceLayout(record);
-    this.recordsByElement.delete(record.element);
+    this.releaseSource(record);
     record.element = replacement;
-    record.originalAttributes = originalAttributes;
-    record.sourceTextNodes = collectSourceTextNodes(replacement, record.mixedContent);
-    record.originalTextNodeValues = snapshotTextNodes(record.sourceTextNodes);
+    record.originalAttributes = getOriginalAttributes(replacement);
+    this.snapshotSourceText(record);
     replacement.setAttribute(SOURCE_ATTRIBUTE, record.sourceId);
     replacement.setAttribute(TRANSLATED_ATTRIBUTE, GENERATED_VALUE);
     replacement.setAttribute(SESSION_ATTRIBUTE, this.sessionId);
     if (record.sourceHash) replacement.setAttribute(SOURCE_HASH_ATTRIBUTE, record.sourceHash);
     replacement.removeAttribute(PENDING_SOURCE_HASH_ATTRIBUTE);
     this.recordsByElement.set(replacement, record);
-    this.observeSourceLayout(record);
+    if (this.presentation.translationMode === TRANSLATION_MODES.ORIGINAL_TRANSLATION) {
+      this.observeSourceLayout(record);
+    } else {
+      this.applyRecordPresentation(record);
+    }
     return replacement;
   }
 
@@ -2812,53 +2792,49 @@ export class TranslationRenderer {
     return translation;
   }
 
+  releaseSource(record) {
+    const {element} = record;
+    this.unobserveSourceLayout(record);
+    if (element.getAttribute(SESSION_ATTRIBUTE) === this.sessionId) {
+      this.restoreSourceText(record);
+      for (const name of ATTRIBUTE_NAMES) restoreAttribute(element, name, record.originalAttributes[name]);
+      this.unwrapSegment(record);
+    }
+    this.recordsByElement.delete(element);
+  }
+
+  removeRecord(record, reservationParents) {
+    if (isGridLayoutPlacement(record.placement)) {
+      cleanupGridLayoutPlacement(record, reservationParents);
+    } else {
+      record.translation?.parentNode?.removeChild(record.translation);
+      if (isTableLinkedPlacement(record.placement)) unregisterTableLinkedRecord(record);
+    }
+    this.releaseSource(record);
+    this.records.delete(record.sourceId);
+  }
+
   remove(element) {
     const record = this.recordsByElement.get(element);
     if (!record) return false;
-
-    this.unobserveSourceLayout(record);
-    record.translation?.parentNode?.removeChild(record.translation);
-    if (isTableLinkedPlacement(record.placement)) unregisterTableLinkedRecord(record);
-    if (element?.getAttribute(SESSION_ATTRIBUTE) === this.sessionId) {
-      this.restoreSourceText(record);
-      for (const name of ATTRIBUTE_NAMES) restoreAttribute(element, name, record.originalAttributes[name]);
-    }
-    cleanupGridLayoutPlacement(record);
-    this.unwrapSegment(record);
-    this.recordsByElement.delete(element);
-    this.records.delete(record.sourceId);
+    this.removeRecord(record);
     return true;
   }
 
   pruneDisconnected() {
-    for (const [sourceId, record] of this.records) {
+    const reservationParents = new Set();
+    for (const record of this.records.values()) {
       if (record.element?.isConnected !== false) continue;
       if (this.rebindDisconnectedRecord(record)) continue;
-      this.unobserveSourceLayout(record);
-      record.translation?.parentNode?.removeChild(record.translation);
-      if (isTableLinkedPlacement(record.placement)) unregisterTableLinkedRecord(record);
-      if (record.element?.getAttribute(SESSION_ATTRIBUTE) === this.sessionId) {
-        for (const name of ATTRIBUTE_NAMES) restoreAttribute(record.element, name, record.originalAttributes[name]);
-      }
-      cleanupGridLayoutPlacement(record);
-      this.recordsByElement.delete(record.element);
-      this.records.delete(sourceId);
+      this.removeRecord(record, reservationParents);
     }
+    flushGridLayoutReservations(reservationParents);
   }
 
   removeAll() {
-    for (const record of this.records.values()) {
-      const {element, translation, originalAttributes} = record;
-      this.unobserveSourceLayout(record);
-      translation?.parentNode?.removeChild(translation);
-      if (isTableLinkedPlacement(record.placement)) unregisterTableLinkedRecord(record);
-      cleanupGridLayoutPlacement(record);
-      if (element?.getAttribute(SESSION_ATTRIBUTE) !== this.sessionId) continue;
-      this.restoreSourceText(record);
-      for (const name of ATTRIBUTE_NAMES) restoreAttribute(element, name, originalAttributes[name]);
-      this.unwrapSegment(record);
-      this.recordsByElement.delete(element);
-    }
+    const reservationParents = new Set();
+    for (const record of this.records.values()) this.removeRecord(record, reservationParents);
+    flushGridLayoutReservations(reservationParents);
 
     this.cancelScheduledGridExternalGroupSync();
     this.cancelScheduledLayoutSync();
@@ -2875,7 +2851,6 @@ export class TranslationRenderer {
     }
 
     this.style?.parentNode?.removeChild(this.style);
-    this.records.clear();
   }
 }
 
