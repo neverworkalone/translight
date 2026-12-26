@@ -9,12 +9,12 @@ import {
   SEGMENT_ID_ATTRIBUTE,
   SEGMENT_SELECTOR,
   hasVisibleBlockDescendant,
+  isEligibleSource,
   isExcluded,
   isHidden,
   isPsnProfilesPage,
   PSNPROFILES_OVERVIEW_LABEL_SELECTOR
 } from './block-collector.js';
-import {isTranslatableBlock} from './language.js';
 import {hashSourceText} from './translation-queue.js';
 
 export const TRANSLATION_TAG = 'translight-translation';
@@ -1503,12 +1503,16 @@ function preserveGridLayoutFallbackDisplay(record) {
   const display = getDisplay(element);
   if (!display || display === 'none') return;
   placement.fallbackDisplay = applyGridStyle(element.style, 'display', display);
+  record.renderer.rememberDisplayWrite(element);
 }
 
 function restoreGridLayoutFallbackDisplay(record) {
   const placement = record?.placement;
   if (!placement?.fallbackDisplay) return;
-  restoreGridStyle(record.element.style, 'display', placement.fallbackDisplay);
+  if (matchesGridStyle(record.element.style, 'display', placement.fallbackDisplay)) {
+    restoreGridStyle(record.element.style, 'display', placement.fallbackDisplay);
+    record.renderer.rememberDisplayWrite(record.element);
+  }
   placement.fallbackDisplay = null;
 }
 
@@ -2207,6 +2211,63 @@ export class TranslationRenderer {
     return hashSourceText(sourceText) === sourceHash;
   }
 
+  // A short translation can leave the original in place, hidden by our
+  // stylesheet. Read the site's cascade synchronously, before the next paint.
+  withSiteVisibility(root, read, includeDescendants = false) {
+    if (this.presentation.translationMode !== TRANSLATION_MODES.TRANSLATION_ONLY ||
+        !this.records.size) return read();
+    const hidden = [];
+    const reveal = (element) => {
+      const record = this.recordsByElement.get(element);
+      if (record?.fallbackMode !== TRANSLATION_MODES.TRANSLATION_ONLY ||
+          element.getAttribute(HIDDEN_ATTRIBUTE) !== GENERATED_VALUE ||
+          element.getAttribute(SESSION_ATTRIBUTE) !== this.sessionId) return;
+      const display = record.placement?.fallbackDisplay;
+      const owned = display && matchesGridStyle(element.style, 'display', display);
+      hidden.push({record, display: owned ? display : null});
+      element.removeAttribute(HIDDEN_ATTRIBUTE);
+      if (owned) {
+        restoreGridStyle(element.style, 'display', display);
+        this.rememberDisplayWrite(element);
+      }
+    };
+    try {
+      reveal(root);
+      if (includeDescendants) {
+        for (const element of root.querySelectorAll(`[${HIDDEN_ATTRIBUTE}="true"]`)) reveal(element);
+      }
+      return read();
+    } finally {
+      for (const {record, display} of hidden) {
+        const {element} = record;
+        if (this.recordsByElement.get(element) !== record) continue;
+        if (display) {
+          element.style.setProperty('display', display.appliedValue, 'important');
+          this.rememberDisplayWrite(element);
+        }
+        element.setAttribute(HIDDEN_ATTRIBUTE, GENERATED_VALUE);
+      }
+    }
+  }
+
+  canApplyResult(block, targetLanguage) {
+    return this.withSiteVisibility(block.element, () =>
+      isEligibleSource(block.element, block.text, targetLanguage, block.mixedContent) &&
+      this.isSourceHashCurrent(block)
+    );
+  }
+
+  rememberDisplayWrite(element) {
+    this.displayWrites ??= new WeakMap();
+    this.displayWrites.set(element, element.style.display);
+  }
+
+  takeDisplayWrites() {
+    const writes = this.displayWrites;
+    this.displayWrites = null;
+    return writes;
+  }
+
   setSourceTextNode(node, value) {
     this.replacementWrites ??= new WeakMap();
     this.replacementWrites.set(node, {...this.replacementWrites.get(node), value});
@@ -2278,9 +2339,12 @@ export class TranslationRenderer {
     segment.remove();
   }
 
-  isCurrentPresentation(element) {
+  isCurrentPresentation(element, targetLanguage) {
     const record = this.recordsByElement.get(element);
     if (!record?.replaced) return false;
+    if (targetLanguage && !isEligibleSource(element, record.originalText, targetLanguage, record.mixedContent)) {
+      return false;
+    }
     const currentNodes = collectSourceTextNodes(record.element, record.mixedContent, {
       replacementWrappers: new Set(record.replacementWrappers)
     });
@@ -2590,7 +2654,7 @@ export class TranslationRenderer {
           candidate.matches?.(GENERATED_SELECTOR) || !candidate.isConnected) {
         return false;
       }
-      if (isExcluded(candidate) || isHidden(candidate)) return false;
+      if (!isEligibleSource(candidate, record.originalText, DEFAULT_SETTINGS.targetLanguage, record.mixedContent)) return false;
       if (!this.isSourceHashCurrent({
         element: candidate,
         sourceHash: record.sourceHash,
@@ -2631,14 +2695,16 @@ export class TranslationRenderer {
       record.translation = connectedTranslation;
       return 'connected';
     }
-    if (isExcluded(record.element) || isHidden(record.element)) return 'invalid';
+    return this.withSiteVisibility(record.element, () => this.checkMissingSource(record, targetLanguage));
+  }
 
+  checkMissingSource(record, targetLanguage) {
     const {nodes: sourceTextNodes, text: rawSourceText} = collectSourceText(
       record.element,
       record.mixedContent
     );
     const sourceText = normalizeSourceText(rawSourceText);
-    if (!sourceText || !isTranslatableBlock(record.element, sourceText, targetLanguage)) return 'invalid';
+    if (!isEligibleSource(record.element, sourceText, targetLanguage, record.mixedContent)) return 'invalid';
     if (record.sourceHash) {
       if (hashSourceText(sourceText) !== record.sourceHash) return 'changed';
     } else if (normalizeSourceText(record.originalText) !== sourceText) {
