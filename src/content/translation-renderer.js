@@ -18,6 +18,8 @@ import {
   PSNPROFILES_OVERVIEW_LABEL_SELECTOR
 } from './block-collector.js';
 import {hashSourceText} from './translation-queue.js';
+import {matchInlineLinks} from './inline-link-matches.js';
+import {clearInlineLinks, displayInlineLinks} from './inline-link-presentation.js';
 
 export const TRANSLATION_TAG = 'translight-translation';
 export const GENERATED_ATTRIBUTE = 'data-translight-generated';
@@ -1174,18 +1176,22 @@ function planPresentation(record, presentation) {
   const mode = presentation.translationMode;
   const translationFirst = mode === TRANSLATION_MODES.TRANSLATION_ORIGINAL;
   const only = mode === TRANSLATION_MODES.TRANSLATION_ONLY;
-  const parts = translationFirst || only
+  // A sentence translation contains no alignment information for a link.
+  // Keep bilingual links on the original and request labels only in single mode.
+  const linked = !record.tableLinked && record.inlineLinks.length > 0;
+  const parts = !linked && (translationFirst || only)
     ? replacementValuesForNodes(record.originalTextNodeValues, record.translatedText)
     : null;
-  const position = planPlacement(record, {before: translationFirst && parts.fallback, translationFirst});
+  const position = planPlacement(record, {before: translationFirst && (linked || parts?.fallback), translationFirst});
   const replacement = parts && !parts.fallback && !position.keepParagraph ? parts : null;
   const showOriginal = translationFirst && Boolean(replacement);
   return {
     ...position,
     mode,
     replacement,
-    suppress: only && Boolean(replacement),
-    hideSource: only && !replacement,
+    inlineLinks: only && linked,
+    suppress: only && (linked || Boolean(replacement)),
+    hideSource: only && !linked && !replacement,
     role: showOriginal ? ROLE_ORIGINAL : ROLE_TRANSLATION,
     text: showOriginal ? record.originalText : record.translatedText,
     style: only || showOriginal ? null : presentation.displayStyle
@@ -1222,7 +1228,7 @@ function planPlacement(record, {before, translationFirst = false}) {
     sourceStyle: view.getComputedStyle(element),
     parentStyle: element.parentElement && view.getComputedStyle(element.parentElement)
   };
-  const kind = desiredGridLayoutPlacementKind(element, layout);
+  const kind = desiredGridLayoutPlacementKind(element, layout, before && record.inlineLinks.length > 0);
   if (kind) {
     const grid = gridPlacement(record, kind);
     if (isGridLayoutPlacement(grid)) return {placement: grid, before, layout};
@@ -1488,11 +1494,12 @@ function collectSourceText(
 ) {
   const nodes = [];
   const textParts = [];
-  const visit = (parent) => {
+  const inlineLinks = [];
+  const visit = (parent, readText = includeText) => {
     for (const child of parent.childNodes ?? []) {
       if (child.nodeType === 3) {
         nodes.push(child);
-        if (includeText) textParts.push(child.nodeValue ?? '');
+        if (readText) textParts.push(child.nodeValue ?? '');
         continue;
       }
       // A label already placed inside the source is never part of its range.
@@ -1500,21 +1507,28 @@ function collectSourceText(
       if (isHidden(child, {includeAncestors: false})) continue;
       // Only this record's highlight spans may bypass their own translate=no.
       if (replacementWrappers?.has(child)) {
-        visit(child);
+        visit(child, readText);
         continue;
       }
       if (isExcluded(child) || child.matches(GENERATED_SELECTOR)) continue;
       if (child.matches(SEGMENT_SELECTOR)) continue;
       if (mixedContent && child.matches(BLOCK_SELECTOR)) continue;
       if (child.tagName.toLowerCase() === 'br') {
-        if (includeText) textParts.push(' ');
+        if (readText) textParts.push(' ');
         continue;
       }
-      visit(child);
+      const link = child.localName === 'a' && child.hasAttribute('href');
+      const start = nodes.length;
+      const firstPart = textParts.length;
+      visit(child, readText || link);
+      if (link && nodes.length > start) {
+        const label = normalizeSourceText(textParts.slice(firstPart).join(''));
+        if (label) inlineLinks.push({anchor: child, start, end: nodes.length, label});
+      }
     }
   };
   visit(element);
-  return {nodes, text: includeText ? textParts.join('') : ''};
+  return {nodes, inlineLinks, text: includeText ? textParts.join('') : ''};
 }
 
 function collectSourceTextNodes(element, mixedContent = false, options = {}) {
@@ -1864,8 +1878,10 @@ function styleText(sessionId, presentation) {
   `;
 }
 
-function desiredGridLayoutPlacementKind(element, layout) {
+function desiredGridLayoutPlacementKind(element, layout, beforeLink = false) {
   if (!isGridLayoutSource(element, layout)) return null;
+  // The anchored layout can only paint a label below its source.
+  if (beforeLink) return GRID_LAYOUT_EXTERNAL_PLACEMENT;
   const parent = element.parentElement;
   return gridHasSingleRow(parent) && !hasHiddenOverflowBetween(element, parent)
     ? GRID_LAYOUT_ANCHORED_PLACEMENT
@@ -1883,10 +1899,11 @@ function gridLayoutPlacementMatches(record, kind) {
 }
 
 export class TranslationRenderer {
-  constructor({document = globalThis.document, sessionId, settings = DEFAULT_SETTINGS}) {
+  constructor({document = globalThis.document, sessionId, settings = DEFAULT_SETTINGS, requestLinkTranslations}) {
     if (!document) throw new Error('TranslationRenderer requires a document.');
     this.document = document;
     this.sessionId = sessionId;
+    this.requestLinkTranslations = requestLinkTranslations;
     this.records = new Map();
     this.segments = new Map();
     this.segmentGroups = new WeakMap();
@@ -1997,7 +2014,9 @@ export class TranslationRenderer {
     if (record.placement.kind === GRID_LAYOUT_EXTERNAL_PLACEMENT) {
       consumeGridExternalOrderChanges(gridLayoutExternalSources.get(record.translation)?.group);
     }
-    const kind = desiredGridLayoutPlacementKind(record.element);
+    const beforeLink = this.presentation.translationMode === TRANSLATION_MODES.TRANSLATION_ORIGINAL &&
+      record.inlineLinks.length > 0;
+    const kind = desiredGridLayoutPlacementKind(record.element, undefined, beforeLink);
     if (kind && gridLayoutPlacementMatches(record, kind)) return;
     this.relocateRecord(record);
   }
@@ -2150,7 +2169,8 @@ export class TranslationRenderer {
   }
 
   snapshotSourceText(record, sourceText) {
-    const {nodes, text} = collectSourceText(record.element, record.mixedContent);
+    const {nodes, text, inlineLinks} = collectSourceText(record.element, record.mixedContent);
+    record.inlineLinks = inlineLinks;
     record.sourceTextNodes = nodes;
     record.originalTextNodeValues = snapshotTextNodes(nodes);
     record.originalText = normalizeSourceText(sourceText ?? text);
@@ -2399,18 +2419,25 @@ export class TranslationRenderer {
     if (targetLanguage && !isEligibleSource(element, record.originalText, targetLanguage, record.mixedContent)) {
       return false;
     }
-    const currentNodes = collectSourceTextNodes(record.element, record.mixedContent, {
+    const {nodes: currentNodes, inlineLinks} = collectSourceText(record.element, record.mixedContent, {
+      includeText: false,
       replacementWrappers: new Set(record.replacementWrappers)
     });
+    const layout = record.linkLayout;
+    if (layout && (inlineLinks.length !== layout.ordered.length ||
+        inlineLinks.some(({anchor}, i) => anchor !== layout.ordered[i].anchor) ||
+        layout.generated.some((node) => !element.contains(node)))) return false;
     const values = record.presentedTextNodeValues;
     return currentNodes.length === values.length &&
-      currentNodes.every((node, index) =>
-        node === record.sourceTextNodes[index] && node.nodeValue === values[index]
-      );
+      currentNodes.every((node, i) => {
+        const index = layout?.indices?.[i] ?? i;
+        return node === record.sourceTextNodes[index] && node.nodeValue === values[index];
+      });
   }
 
   restoreSourceText(record, {onlyIfChanged = false} = {}) {
     if (!record.replaced || (onlyIfChanged && this.isCurrentPresentation(record.element))) return false;
+    if (record.linkLayout) clearInlineLinks(record);
     // The site can reorder, replace or detach nodes before the observer runs.
     // Restore only our writes, without inserting any old nodes into the DOM.
     record.sourceTextNodes.forEach((node, index) => {
@@ -2526,6 +2553,26 @@ export class TranslationRenderer {
     restoreAttribute(element, HIDDEN_PLACEMENT_ATTRIBUTE, record.originalAttributes?.[HIDDEN_PLACEMENT_ATTRIBUTE]);
   }
 
+  requestInlineLinks(record) {
+    if (!this.requestLinkTranslations || !record.linkLayout) return;
+    const {element, inlineLinks, translatedText} = record;
+    const request = {};
+    record.linkRequest = request;
+    const hrefs = inlineLinks.map(({anchor}) => anchor.getAttribute('href'));
+    const labels = inlineLinks.map(({label}) => label);
+    this.requestLinkTranslations(record, labels, (results) => {
+      if (record.linkRequest !== request) return;
+      record.linkRequest = null;
+      if (!element.isConnected || record.pendingHash ||
+          !this.isCurrentPresentation(element, DEFAULT_SETTINGS.targetLanguage)) return;
+      const ranges = matchInlineLinks(translatedText, results);
+      for (const [index, {anchor}] of inlineLinks.entries()) {
+        if (anchor.getAttribute('href') !== hrefs[index]) ranges[index] = null;
+      }
+      displayInlineLinks(record, ranges);
+    });
+  }
+
   applyRecordPresentation(record, {relocate = false, fresh = false} = {}) {
     const {element, translation} = record;
     if (record.fallbackMode) {
@@ -2543,7 +2590,7 @@ export class TranslationRenderer {
     }
     const plan = planPresentation(record, this.presentation);
     const styled = plan.mode === TRANSLATION_MODES.TRANSLATION_ORIGINAL;
-    if (!plan.replacement) this.restoreSourceText(record);
+    if (!plan.replacement && !plan.inlineLinks) this.restoreSourceText(record);
 
     if (!relocate || translation.getAttribute(ROLE_ATTRIBUTE) !== plan.role) {
       translation.setAttribute(MODE_ATTRIBUTE, plan.mode);
@@ -2567,7 +2614,13 @@ export class TranslationRenderer {
     } else {
       syncGridLayoutReservation(record);
     }
-    if (plan.replacement) {
+    if (plan.inlineLinks) {
+      if (!record.linkLayout) {
+        displayInlineLinks(record);
+        this.applyReplacementAttributes(record);
+        this.requestInlineLinks(record);
+      }
+    } else if (plan.replacement) {
       this.replaceSourceText(record, plan.replacement, styled);
       this.applyReplacementAttributes(record, {styled});
     } else if (!relocate || plan.hideSource || element.hasAttribute(REPLACED_ATTRIBUTE)) {
@@ -2811,7 +2864,7 @@ export class TranslationRenderer {
     translationText.textContent = String(translatedText ?? '');
     translation.appendChild(translationText);
     const tableLinkedGroup = tableLinked ? this.getTableLinkedGroup(tableLinked) : null;
-    const {nodes: sourceTextNodes, text: rawSourceText} = collectSourceText(
+    const {nodes: sourceTextNodes, text: rawSourceText, inlineLinks} = collectSourceText(
       element,
       Boolean(mixedContent)
     );
@@ -2826,6 +2879,7 @@ export class TranslationRenderer {
       placement: tableLinkedGroup ? {kind: TABLE_LINKED_PLACEMENT, group: tableLinkedGroup} : null,
       placementParent: element.parentElement,
       originalAttributes: getOriginalAttributes(element),
+      inlineLinks,
       sourceTextNodes,
       originalTextNodeValues: snapshotTextNodes(sourceTextNodes),
       originalText: normalizeSourceText(sourceText),

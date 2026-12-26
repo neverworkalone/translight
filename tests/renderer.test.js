@@ -785,6 +785,24 @@ describe('TranslationRenderer', () => {
     `);
   });
 
+  it('keeps a linked sentence in its grid cell when the translation must come first', () => {
+    document.body.innerHTML = '<div style="display:grid;grid-template-columns:1fr">' +
+      '<p style="display:flex">Read <a href="/terms">the policy</a> first.</p></div>';
+    const source = document.querySelector('p');
+    const grid = source.parentNode;
+    const link = source.querySelector('a');
+    const renderer = new TranslationRenderer({
+      document, sessionId: 'grid-links', settings: {translationMode: 'translation-original'}
+    });
+    const label = renderer.insert({element: source, sourceId: 'grid-link', translatedText: '정책을 먼저 읽으세요.'});
+    renderer.syncLayouts();
+    expect(grid.previousSibling).toBe(label);
+    expect(label.textContent).toBe('정책을 먼저 읽으세요.');
+    expect(source.parentNode).toBe(grid);
+    expect(link.textContent).toBe('the policy');
+    renderer.removeAll();
+  });
+
   it('keeps a flex source inside its grid cell while anchoring the translation below it', () => {
     document.body.innerHTML = `
       <div id="layout" style="display:grid;grid-template-columns:60px 1fr">
@@ -2430,6 +2448,8 @@ describe('TranslationRenderer', () => {
   it('preserves inline text nodes and re-translates changed inline content', () => {
     document.body.innerHTML = '<p id="source">Visit <a href="https://openai.com">OpenAI</a> docs</p>';
     const source = document.querySelector('#source');
+    const link = source.querySelector('a');
+    const text = link.firstChild;
     const renderer = new TranslationRenderer({
       document,
       sessionId: 'inline-session',
@@ -2439,33 +2459,36 @@ describe('TranslationRenderer', () => {
       }
     });
 
-    renderer.insert({
+    const translation = renderer.insert({
       element: source,
       sourceId: 'inline-source',
       sourceHash: hashSourceText('Visit OpenAI docs'),
       translatedText: '오픈AI 방문'
     });
 
-    expect(source.querySelector('a')?.textContent).not.toBe('OpenAI');
-    expect(source.textContent).toBe('오픈AI 방문');
-    expect(source.querySelector(`[${REPLACEMENT_TEXT_ATTRIBUTE}="true"]`)).not.toBeNull();
-    expect(source.querySelector('a')?.textContent).not.toBe('');
-
-    const wrapper = source.querySelector(`[${REPLACEMENT_TEXT_ATTRIBUTE}="true"]`);
+    expect(link.textContent).toBe('OpenAI');
+    expect(link.firstChild).toBe(text);
+    expect(source.textContent).toBe('Visit OpenAI docs');
+    expect(source.querySelector(`[${REPLACEMENT_TEXT_ATTRIBUTE}]`)).toBeNull();
+    expect(source.previousSibling).toBe(translation);
+    expect(translation.textContent).toBe('오픈AI 방문');
+    expect(translation.getAttribute('data-translight-style')).toBe(TRANSLATION_STYLES.HIGHLIGHT);
     renderer.restoreChangedSources();
-    expect(source.textContent).toBe('오픈AI 방문');
-    expect(source.contains(wrapper)).toBe(true);
+    expect(source.previousSibling).toBe(translation);
+    expect(link.firstChild).toBe(text);
 
-    source.querySelector('a').textContent = 'OpenAI team';
+    link.textContent = 'OpenAI team';
     renderer.restoreChangedSources();
     const changedBlock = collectTranslationBlocks(document.body).find((block) => block.element === source);
     expect(changedBlock?.text).toBe('Visit OpenAI team docs');
 
     renderer.insert({...changedBlock, translatedText: '오픈AI 팀 방문'});
-    expect(source.querySelector('a')?.textContent).not.toBe('OpenAI team');
-    expect(source.textContent).toBe('오픈AI 팀 방문');
-    expect([...source.querySelectorAll(`[${REPLACEMENT_TEXT_ATTRIBUTE}="true"]`)]
-      .map((node) => node.textContent).join('')).toBe('오픈AI 팀 방문');
+    expect(source.querySelector('a')).toBe(link);
+    expect(link.textContent).toBe('OpenAI team');
+    expect(source.textContent).toBe('Visit OpenAI team docs');
+    expect(source.previousSibling).toBe(translation);
+    expect(translation.textContent).toBe('오픈AI 팀 방문');
+    expect(translation.querySelector('a')).toBeNull();
 
     renderer.removeAll();
     expect(document.body.innerHTML).toBe(
@@ -2473,7 +2496,7 @@ describe('TranslationRenderer', () => {
     );
   });
 
-  it('falls back without emptying inline nodes when translation is too short to distribute', () => {
+  it('keeps the original link below even a very short translation without label results', () => {
     document.body.innerHTML = '<p id="source"><a href="https://example.com">Open</a> or <em>close</em></p>';
     const source = document.querySelector('#source');
     const renderer = new TranslationRenderer({
@@ -2489,13 +2512,13 @@ describe('TranslationRenderer', () => {
       translatedText: '번역'
     });
 
-    expect(source.textContent).toBe('Open or close');
+    expect(source.textContent).toBe('번역Open');
     expect(source.querySelector('a')?.textContent).toBe('Open');
-    expect(source.querySelector('em')?.textContent).toBe('close');
-    expect(source.hasAttribute(REPLACED_ATTRIBUTE)).toBe(false);
-    expect(source.getAttribute(HIDDEN_ATTRIBUTE)).toBe('true');
+    expect(source.querySelector('em')?.textContent).toBe('');
+    expect(source.hasAttribute(REPLACED_ATTRIBUTE)).toBe(true);
+    expect(source.hasAttribute(HIDDEN_ATTRIBUTE)).toBe(false);
     expect(source.hasAttribute(HIDDEN_PLACEMENT_ATTRIBUTE)).toBe(false);
-    expect(document.querySelector('translight-translation')?.textContent).toBe('번역');
+    expect(source.querySelector('br')?.nextSibling).toBe(source.querySelector('a'));
 
     renderer.removeAll();
     expect(document.body.innerHTML).toBe(

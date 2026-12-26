@@ -4,7 +4,7 @@ import { ChromeTranslateProvider } from '../translation/chrome-provider.js';
 import { MODEL_STATE } from '../translation/model-state.js';
 import { isTranslationCancelled, TranslationCancelledError } from '../translation/provider.js';
 import { TranslationRenderer } from './translation-renderer.js';
-import { createDefaultSettings, normalizeSettings } from '../settings.js';
+import { createDefaultSettings, normalizeSettings, TRANSLATION_MODES } from '../settings.js';
 import { isTranslatableTitle } from './language.js';
 
 const DEFAULT_CONCURRENCY = 3;
@@ -250,7 +250,8 @@ export class PageSession {
       this.renderer = new TranslationRenderer({
         document: this.document,
         sessionId: this.sessionId,
-        settings: this.settings
+        settings: this.settings,
+        requestLinkTranslations: (record, labels, complete) => this.requestLinkTranslations(record, labels, complete)
       });
       await this.provider.prepare({
         signal,
@@ -326,6 +327,9 @@ export class PageSession {
       }
       const queue = this.queue;
       await queue.enqueueAll(this.tagBlocks(blocks, routeGeneration));
+      // A continued route can retain a completed sentence whose labels
+      // still need translation, even if no body blocks were collected.
+      if (!blocks.length) await queue.whenIdle();
       if (!this.isCurrent()) throw new TranslationCancelledError();
       if (this.routeDecisionPending || routeGeneration !== this.routeGeneration) {
         blocks = null;
@@ -349,7 +353,8 @@ export class PageSession {
     this.firstError = null;
     let queue;
     queue = new TranslationQueue({
-      translate: (text, options) => this.translateThroughQueue(text, options),
+      waitForProvider: () => this.waitForRetiredQueues(signal),
+      translate: async (text, {signal}) => this.provider.translate(text, {signal}),
       concurrency: this.concurrency,
       cache: this.translationCache,
       document: this.document,
@@ -379,6 +384,21 @@ export class PageSession {
     });
     this.queue = queue;
     if (this.paused) this.queue.pause();
+  }
+
+  requestLinkTranslations(record, labels, complete) {
+    if (!this.isCurrent() || this.routeDecisionPending) return;
+    if (!this.queue) this.createQueue(this.controller.signal);
+    const {queue, routeGeneration} = this;
+    const token = record.linkRequest;
+    const current = () => this.queue === queue && this.routeGeneration === routeGeneration &&
+      !this.routeDecisionPending && this.settings.translationMode === TRANSLATION_MODES.TRANSLATION_ONLY &&
+      record.linkRequest === token && record.element.isConnected &&
+      this.renderer?.getRecordForElement(record.element) === record;
+    queue.enqueueLinkLabels(labels, current, (results) => {
+      complete(results);
+      queue.invalidateLayout();
+    });
   }
 
   retireQueue(queue) {
@@ -420,21 +440,12 @@ export class PageSession {
     });
   }
 
-  async translateThroughQueue(text, {signal, queue} = {}) {
-    if (queue?.cancelled || signal?.aborted || !this.isCurrent()) {
-      throw new TranslationCancelledError();
-    }
-    const retiredQueues = [...this.retiredQueues].filter((candidate) => candidate !== queue);
-    if (retiredQueues.length) {
-      await this.waitForSignalOrSettled(
-        Promise.all(retiredQueues.map((candidate) => candidate.whenSettled())),
-        signal
-      );
-    }
-    if (queue?.cancelled || signal?.aborted || !this.isCurrent()) {
-      throw new TranslationCancelledError();
-    }
-    return this.provider.translate(text, {signal});
+  waitForRetiredQueues(signal) {
+    if (!this.retiredQueues.size) return null;
+    return this.waitForSignalOrSettled(
+      Promise.all([...this.retiredQueues].map((queue) => queue.whenSettled())),
+      signal
+    );
   }
 
   async translateBlocks(blocks, signal) {
@@ -882,6 +893,13 @@ export class PageSession {
     if (!continueTranslation) {
       this.stop({notify: false});
       return true;
+    }
+    // The canceled queue cannot deliver labels for retained sentences.
+    // This also covers switches to translation-only during the decision.
+    if (this.renderer && this.settings.translationMode === TRANSLATION_MODES.TRANSLATION_ONLY) {
+      for (const record of this.renderer.records.values()) {
+        if (record.linkRequest && record.element.isConnected) this.renderer.requestInlineLinks(record);
+      }
     }
     this.scheduleRouteRescans(routeGeneration, hadMutation);
     return true;
