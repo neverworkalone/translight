@@ -172,7 +172,8 @@ export class PageSession {
       ...options,
       isActiveSource: options.isActiveSource ?? ((element) => this.renderer?.hasRecord?.(element) ?? false),
       isCurrentPresentation: (element) => this.renderer?.isCurrentPresentation(element, this.settings.targetLanguage),
-      onCurrentSource: (element) => this.renderer?.reconcileSourcePosition(element)
+      onCurrentSource: (element) => this.renderer?.reconcileSourcePosition(element),
+      onTableLinkedGroup: (cell, source) => this.renderer?.reconcileTableLinkedGroup(cell, source)
     });
     const blocks = this.renderer ? this.renderer.withSiteVisibility(root, collect, true) : collect();
     if (this.renderer) {

@@ -1190,7 +1190,7 @@ function planPresentation(record, presentation) {
   const only = mode === TRANSLATION_MODES.TRANSLATION_ONLY;
   // A sentence translation contains no alignment information for a link.
   // Keep bilingual links on the original and request labels only in single mode.
-  const linked = !record.tableLinked && record.inlineLinks.length > 0;
+  const linked = !isTableLinkedPlacement(record.placement) && record.inlineLinks.length > 0;
   const parts = !linked && (translationFirst || only)
     ? replacementValuesForNodes(record.originalTextNodeValues, record.translatedText)
     : null;
@@ -1271,44 +1271,30 @@ function isTableLinkedPlacement(placement) {
   return placement?.kind === TABLE_LINKED_PLACEMENT;
 }
 
-function tableLinkedRecordIndex(record) {
-  const index = Number(record?.tableLinked?.index);
-  return Number.isFinite(index) ? index : Number.MAX_SAFE_INTEGER;
-}
-
 function placeTableLinkedGroup(group) {
-  const {cell, element} = group ?? {};
-  if (!cell || !element || !cell.isConnected) return;
-  const items = (group.items ?? []).filter((item) => item?.parentNode === cell);
-  const lastItem = items.at(-1);
-  insertBeforeIfNeeded(cell, element, lastItem?.nextSibling ?? null);
+  const {cell, element, lastItem} = group;
+  if (!cell.isConnected) return;
+  const reference = lastItem?.parentNode === cell ? lastItem.nextSibling : null;
+  insertBeforeIfNeeded(cell, element, reference);
 }
 
 function placeTableLinkedRecord(group, record) {
-  if (!group?.element || !record?.translation) return;
   placeTableLinkedGroup(group);
-  const index = tableLinkedRecordIndex(record);
-  const reference = group.markers?.get(index);
-  insertBeforeIfNeeded(
-    group.element,
-    record.translation,
-    reference?.parentNode === group.element ? reference : null
-  );
+  const marker = group.markers.get(record.element);
+  insertBeforeIfNeeded(group.element, record.translation, marker?.parentNode === group.element ? marker : null);
+  group.displayed.add(record);
 }
 
-function removeEmptyTableLinkedGroup(group) {
-  if (!group?.element?.querySelector?.(TRANSLATION_TAG)) {
-    group.element?.parentNode?.removeChild(group.element);
-  }
+function detachTableLinkedRecord(group, record) {
+  group.displayed.delete(record);
+  if (!group.displayed.size) group.element.remove();
 }
 
 function unregisterTableLinkedRecord(record) {
-  const group = record?.placement?.group;
-  if (!group) return;
-  for (const [sourceId, candidate] of group.records ?? []) {
-    if (candidate === record) group.records.delete(sourceId);
-  }
-  removeEmptyTableLinkedGroup(group);
+  const {group} = record.placement;
+  detachTableLinkedRecord(group, record);
+  group.records.delete(record);
+  if (!group.records.size) record.renderer.tableLinkedGroups.delete(group.cell);
 }
 
 function hasNestedBlocks(element) {
@@ -1320,7 +1306,7 @@ function detachTranslationForPresentation(record) {
   if (!translation) return;
   if (isTableLinkedPlacement(record.placement)) {
     translation.parentNode?.removeChild(translation);
-    removeEmptyTableLinkedGroup(record.placement.group);
+    detachTableLinkedRecord(record.placement.group, record);
     record.translationSuppressed = true;
     return;
   }
@@ -1347,7 +1333,7 @@ function applyPlacement(record, plan, reservationParents) {
   if (isTableLinkedPlacement(placement)) {
     if (parent) {
       insertBeforeIfNeeded(parent, translation, reference);
-      removeEmptyTableLinkedGroup(placement.group);
+      detachTableLinkedRecord(placement.group, record);
     } else {
       placeTableLinkedRecord(placement.group, record);
     }
@@ -1967,6 +1953,7 @@ export class TranslationRenderer {
     this.recordsByElement = new WeakMap();
     this.replacementWrites = null;
     this.tableLinkedGroups = new WeakMap();
+    this.tableLinkedSources = new WeakMap();
     const ResizeObserverClass = document.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
     this.layoutRecordsByTarget = new Map();
     this.layoutTargetWidths = new Map();
@@ -1986,11 +1973,36 @@ export class TranslationRenderer {
     this.updateStyleSheet();
   }
 
-  getTableLinkedGroup(tableLinked) {
-    const sourceGroup = tableLinked?.group;
-    const cell = sourceGroup?.cell;
-    if (!cell || !TABLE_CELL_TAGS.has(cell.tagName?.toLowerCase())) return null;
+  reconcileTableLinkedGroup(cell, source) {
+    const group = this.tableLinkedGroups.get(cell);
+    // A move between cells is reconciled by the destination. Outside a
+    // cell the link belongs to its new paragraph and must lose its old label.
+    if (group) {
+      for (const record of group.records) {
+        const parent = record.element.parentElement;
+        if (parent !== cell && !parent?.matches('td,th')) this.removeRecord(record);
+      }
+    }
+    if (!source) {
+      if (this.tableLinkedSources.has(cell)) this.tableLinkedSources.set(cell, null);
+      if (!this.records.size) return;
+      for (const item of Array.from(cell.children)) {
+        const record = this.recordsByElement.get(item);
+        if (isTableLinkedPlacement(record?.placement)) this.removeRecord(record);
+      }
+      return;
+    }
 
+    // The queue shares pending requests by element and text. A response can
+    // still carry its previous cell or order after this collection.
+    this.tableLinkedSources.set(cell, source);
+    if (group || (this.records.size && source.items.some((item) => this.recordsByElement.has(item)))) {
+      this.getTableLinkedGroup(source);
+    }
+  }
+
+  getTableLinkedGroup(source) {
+    const {cell, items} = source;
     let group = this.tableLinkedGroups.get(cell);
     if (!group) {
       const element = this.document.createElement('span');
@@ -1998,29 +2010,39 @@ export class TranslationRenderer {
       element.setAttribute(GENERATED_ATTRIBUTE, GENERATED_VALUE);
       element.setAttribute(SESSION_ATTRIBUTE, this.sessionId);
       element.setAttribute(TABLE_LINK_GROUP_ATTRIBUTE, GENERATED_VALUE);
-      const markers = new Map();
-      for (let index = 0; index < (sourceGroup.items ?? []).length; index += 1) {
-        const marker = this.document.createComment('translight-table-link-item');
-        markers.set(index, marker);
-        element.appendChild(marker);
-      }
-      group = {
-        cell,
-        items: sourceGroup.items ?? [],
-        element,
-        markers,
-        records: new Map()
-      };
+      group = {cell, element, markers: new Map(), records: new Set(), displayed: new Set()};
       this.tableLinkedGroups.set(cell, group);
-    } else if (sourceGroup.items?.length) {
-      group.items = sourceGroup.items;
-      group.markers ??= new Map();
-      for (let index = group.markers.size; index < sourceGroup.items.length; index += 1) {
-        const marker = this.document.createComment('translight-table-link-item');
-        group.markers.set(index, marker);
+    }
+    if (group.source === source) return group;
+
+    // Each marker is a position. Assign those positions to the new source
+    // order once per collection and keep pending slots for out-of-order replies.
+    const slots = group.markers.values();
+    group.source = source;
+    group.lastItem = items.at(-1);
+    group.markers = new Map();
+    if (group.element.isConnected) placeTableLinkedGroup(group);
+    for (const item of items) {
+      let marker = slots.next().value;
+      if (!marker) {
+        marker = this.document.createComment('translight-table-link-item');
         group.element.appendChild(marker);
       }
+      group.markers.set(item, marker);
+      const record = this.recordsByElement.get(item);
+      if (!isTableLinkedPlacement(record?.placement)) continue;
+      const previous = record.placement.group;
+      // Only move live labels. Missing labels belong to bounded recovery.
+      const visible = record.translation.isConnected && record.translation.parentNode === previous.element;
+      if (previous !== group) {
+        unregisterTableLinkedRecord(record);
+        record.placement.group = group;
+        record.placementParent = cell;
+        group.records.add(record);
+      }
+      if (visible) placeTableLinkedRecord(group, record);
     }
+    for (const marker of slots) marker.remove();
     return group;
   }
 
@@ -2875,18 +2897,19 @@ export class TranslationRenderer {
     const currentHash = element.getAttribute(SOURCE_HASH_ATTRIBUTE);
     if (existing && currentHash && sourceHash && currentHash !== sourceHash && !pendingHash &&
         !this.isSourceHashCurrent({element, sourceHash, mixedContent})) return null;
+    let tableLinkedGroup = null;
+    if (tableLinked) {
+      const cell = element.parentElement;
+      const source = this.tableLinkedSources.has(cell) ? this.tableLinkedSources.get(cell) : tableLinked.group;
+      if (!source || source.cell !== cell || !TABLE_CELL_TAGS.has(cell.tagName.toLowerCase())) return null;
+      tableLinkedGroup = this.getTableLinkedGroup(source);
+      if (!tableLinkedGroup.markers.has(element)) return null;
+    }
     if (existing) {
-      const previousSourceId = existing.sourceId;
-      const nextTableGroup = tableLinked ? this.getTableLinkedGroup(tableLinked) : null;
       if (existing.sourceId !== sourceId) {
         this.records.delete(existing.sourceId);
         existing.sourceId = sourceId;
         this.records.set(sourceId, existing);
-        const currentTableGroup = existing.placement?.group;
-        if (currentTableGroup?.records?.get(previousSourceId) === existing) {
-          currentTableGroup.records.delete(previousSourceId);
-          currentTableGroup.records.set(sourceId, existing);
-        }
       }
       element.setAttribute(SOURCE_ATTRIBUTE, sourceId);
       element.setAttribute(TRANSLATED_ATTRIBUTE, GENERATED_VALUE);
@@ -2896,20 +2919,17 @@ export class TranslationRenderer {
       const sourceChanged = Boolean(sourceHash && sourceHash !== existing.sourceHash) || Boolean(pendingHash);
       const previousTableGroup = existing.placement?.group ?? null;
       const structureChanged = existing.mixedContent !== nextMixedContent ||
-        previousTableGroup !== nextTableGroup;
+        previousTableGroup !== tableLinkedGroup;
       if (structureChanged) {
         cleanupGridLayoutPlacement(existing);
         existing.translation.parentNode?.removeChild(existing.translation);
         if (previousTableGroup) unregisterTableLinkedRecord(existing);
         existing.mixedContent = nextMixedContent;
-        existing.tableLinked = nextTableGroup ? tableLinked : null;
         existing.placementParent = element.parentElement;
-        existing.placement = nextTableGroup
-          ? {kind: TABLE_LINKED_PLACEMENT, group: nextTableGroup}
+        existing.placement = tableLinkedGroup
+          ? {kind: TABLE_LINKED_PLACEMENT, group: tableLinkedGroup}
           : null;
-        if (nextTableGroup) nextTableGroup.records.set(sourceId, existing);
-      } else {
-        existing.tableLinked = nextTableGroup ? tableLinked : null;
+        if (tableLinkedGroup) tableLinkedGroup.records.add(existing);
       }
       if (sourceChanged || structureChanged) {
         this.refreshOriginalSnapshot(existing, text);
@@ -2938,7 +2958,6 @@ export class TranslationRenderer {
     translationText.setAttribute(TRANSLATION_TEXT_ATTRIBUTE, GENERATED_VALUE);
     translationText.textContent = String(translatedText ?? '');
     translation.appendChild(translationText);
-    const tableLinkedGroup = tableLinked ? this.getTableLinkedGroup(tableLinked) : null;
     const {nodes: sourceTextNodes, text: rawSourceText, inlineLinks} = collectSourceText(
       element,
       Boolean(mixedContent)
@@ -2950,7 +2969,6 @@ export class TranslationRenderer {
       sourceId,
       sourceHash: sourceHash ?? '',
       mixedContent: Boolean(mixedContent),
-      tableLinked: tableLinkedGroup ? tableLinked : null,
       placement: tableLinkedGroup ? {kind: TABLE_LINKED_PLACEMENT, group: tableLinkedGroup} : null,
       placementParent: element.parentElement,
       originalAttributes: getOriginalAttributes(element),
@@ -2977,7 +2995,7 @@ export class TranslationRenderer {
     element.setAttribute(SESSION_ATTRIBUTE, this.sessionId);
     this.records.set(sourceId, record);
     this.recordsByElement.set(element, record);
-    if (tableLinkedGroup) tableLinkedGroup.records.set(sourceId, record);
+    if (tableLinkedGroup) tableLinkedGroup.records.add(record);
     this.applyRecordPresentation(record, {fresh: true});
     return translation;
   }
@@ -3024,6 +3042,8 @@ export class TranslationRenderer {
   removeAll() {
     const reservationParents = new Set();
     for (const record of this.records.values()) this.removeRecord(record, reservationParents);
+    this.tableLinkedSources = new WeakMap();
+    this.tableLinkedGroups = new WeakMap();
     flushGridLayoutReservations(reservationParents);
 
     this.removeSegments();

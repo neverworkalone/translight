@@ -3088,7 +3088,7 @@ describe('TranslationRenderer', () => {
     expect(cell.querySelector(`[${TABLE_LINK_GROUP_ATTRIBUTE}="true"]`)).toBeNull();
   });
 
-  it.each(['a', 'nobr'])('bounds linked table visits and placement writes for %s items', (tag) => {
+  it.each(['a', 'nobr'])('bounds linked table visits and placement writes for <%s> items', (tag) => {
     const measure = (itemCount) => {
       const items = Array.from({length: itemCount}, (_, index) => {
         const link = `<a href="#${index}">First value ${index}</a>`;
@@ -3097,7 +3097,7 @@ describe('TranslationRenderer', () => {
       document.body.innerHTML = `<table><tbody><tr><td>${items.join(' ')}</td></tr></tbody></table>`;
       const cell = document.querySelector('td');
       const renderer = new TranslationRenderer({document, sessionId: `multi-link-scale-${itemCount}`});
-      const visits = {collection: 0, items: 0, records: 0, insertions: 0};
+      const visits = {collection: 0, items: 0, records: 0, markers: 0, insertions: 0};
       const countEntries = (collection, method, key) => {
         const iterate = collection[method].bind(collection);
         vi.spyOn(collection, method).mockImplementation(function* () {
@@ -3114,22 +3114,26 @@ describe('TranslationRenderer', () => {
         return insert.call(this, node, reference);
       });
 
-      try {
-        const blocks = collectTranslationBlocks(document.body);
-        expect(blocks).toHaveLength(itemCount);
-        const source = blocks[0].tableLinked.group;
+      const countItems = (source) => {
         source.items = new Proxy(source.items, {
           get(items, key, receiver) {
             if (/^\d+$/.test(String(key))) visits.items += 1;
             return Reflect.get(items, key, receiver);
           }
         });
+      };
+
+      try {
+        const blocks = collectTranslationBlocks(document.body);
+        expect(blocks).toHaveLength(itemCount);
+        countItems(blocks[0].tableLinked.group);
         for (const [i, block] of blocks.reverse().entries()) {
           renderer.insert({...block, translatedText: `번역 ${block.text}`});
           if (i === 0) {
             const group = renderer.tableLinkedGroups.get(cell);
             for (const method of [Symbol.iterator, 'values', 'entries', 'keys']) {
               countEntries(group.records, method, 'records');
+              countEntries(group.markers, method, 'markers');
             }
             vi.spyOn(group.element, 'querySelector');
           }
@@ -3142,13 +3146,28 @@ describe('TranslationRenderer', () => {
         renderer.updatePresentation({translationMode: TRANSLATION_MODES.TRANSLATION_ORIGINAL});
         renderer.updatePresentation({translationMode: TRANSLATION_MODES.TRANSLATION_ONLY});
         renderer.updatePresentation({translationMode: TRANSLATION_MODES.ORIGINAL_TRANSLATION});
-        renderer.removeAll();
-        expect(group.isConnected).toBe(false);
+        expect.soft(visits.insertions).toBeLessThanOrEqual(2 * itemCount);
         expect.soft(visits.collection).toBeGreaterThanOrEqual(itemCount);
         expect.soft(visits.collection).toBeLessThanOrEqual(3 * itemCount);
         expect.soft(visits.items).toBeLessThanOrEqual(4 * itemCount);
+        expect.soft(visits.markers).toBeLessThanOrEqual(itemCount);
+
+        // A reorder without new requests should cost at most a pass over
+        // the records and a pass over the existing marker slots.
+        visits.collection = visits.items = visits.markers = 0;
+        cell.prepend(cell.querySelectorAll(tag)[itemCount - 1]);
+        collectTranslationBlocks(cell, {onTableLinkedGroup: (element, source) => {
+          countItems(source);
+          renderer.reconcileTableLinkedGroup(element, source);
+        }});
+        expect.soft(group.firstElementChild.textContent).toBe(`번역 First value ${itemCount - 1}`);
+        expect.soft(visits.collection).toBeLessThanOrEqual(3 * itemCount);
+        expect.soft(visits.items).toBeLessThanOrEqual(2 * itemCount);
+        expect.soft(visits.markers).toBeLessThanOrEqual(itemCount);
+        renderer.removeAll();
+        expect(group.isConnected).toBe(false);
         expect.soft(visits.records).toBeLessThanOrEqual(itemCount);
-        expect.soft(group.querySelector).not.toHaveBeenCalled();
+        expect.soft(group.querySelector.mock.calls.length).toBe(0);
         return insertions;
       } finally {
         vi.restoreAllMocks();

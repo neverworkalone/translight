@@ -139,10 +139,20 @@ describe('PageSession', () => {
       await check(left, [2, 5]);
       await check(right, [0, 3, 4]);
       expect(translate).toHaveBeenCalledTimes(6);
-      third.remove();
+
+      // The destination sentence takes ownership of the moved link.
+      const prose = right.parentElement.insertCell();
+      prose.append('Read this story ', third);
       await check(left, [5]);
+      await check(prose, [2]);
+      expect(session.renderer.hasRecord(third)).toBe(false);
       left.querySelector('a').remove();
       await check(left, []);
+      const paragraph = document.createElement('p');
+      document.body.append(paragraph);
+      paragraph.append('Read another story ', first);
+      await check(right, [3, 4]);
+      expect(session.renderer.hasRecord(first)).toBe(false);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       session.stop({notify: false});
@@ -150,7 +160,8 @@ describe('PageSession', () => {
     }
     expect(document.body.innerHTML).not.toContain('translight');
     expect([...right.querySelectorAll('a')].map((item) => item.textContent))
-      .toEqual(['First value 0', 'First value 3', 'First value 4']);
+      .toEqual(['First value 3', 'First value 4']);
+    expect(first.textContent).toBe('First value 0');
   });
 
   it('uses the current table cell when a link moves during a shared translation request', async () => {
