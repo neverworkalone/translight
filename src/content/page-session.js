@@ -3,7 +3,7 @@ import { TranslationQueue } from './translation-queue.js';
 import { ChromeTranslateProvider } from '../translation/chrome-provider.js';
 import { MODEL_STATE } from '../translation/model-state.js';
 import { isTranslationCancelled, TranslationCancelledError } from '../translation/provider.js';
-import { TranslationRenderer } from './translation-renderer.js';
+import { TABLE_LINK_GROUP_ATTRIBUTE, TranslationRenderer } from './translation-renderer.js';
 import { createDefaultSettings, normalizeSettings, TRANSLATION_MODES } from '../settings.js';
 import { isTranslatableTitle } from './language.js';
 
@@ -109,7 +109,7 @@ export class PageSession {
     this.pendingMutationRoots = new Set();
     this.pendingRecoveryElements = new Set();
     this.mutationOverflow = false;
-    this.pendingMutationNeedsCleanup = false;
+    this.pendingRemovedRecords = new Set();
     this.pendingMutationSourceRecords = new Set();
     this.scrollHandler = null;
     this.resizeHandler = null;
@@ -561,7 +561,7 @@ export class PageSession {
     this.routeVisibilityCandidates.clear();
     this.routeVisibilityOverflow = false;
     this.mutationOverflow = false;
-    this.pendingMutationNeedsCleanup = false;
+    this.pendingRemovedRecords.clear();
     this.pendingMutationSourceRecords.clear();
     const view = getView(this.document);
     if (this.scrollHandler) {
@@ -628,6 +628,7 @@ export class PageSession {
       if (this.routeDecisionPending) this.routeMutationSeen = true;
       this.pendingMutationRoots.clear();
       this.mutationOverflow = false;
+      this.pendingRemovedRecords.clear();
       this.pendingMutationSourceRecords.clear();
       if (this.mutationTimer != null) clearTimeout(this.mutationTimer);
       this.mutationTimer = null;
@@ -645,7 +646,6 @@ export class PageSession {
       this.pendingMutationRoots.add(root);
     };
     let hasRelevantMutation = false;
-    let needsRecordCleanup = false;
     const targetedRecoveryElements = new Set();
     const targetedSourceRecords = new Set();
     const changedParents = new Set();
@@ -657,16 +657,19 @@ export class PageSession {
       const record = this.renderer?.getRecordForElement?.(element);
       if (record?.replaced) targetedSourceRecords.add(record);
     };
-    const addRemovedTranslationRecovery = (node) => {
-      if (node?.nodeType !== 1) return;
-      const candidates = [];
-      if (node.matches?.(GENERATED_NODE_SELECTOR)) candidates.push(node);
-      candidates.push(...(node.querySelectorAll?.(GENERATED_NODE_SELECTOR) ?? []));
-      for (const candidate of candidates) {
-        const recoveredRecord = this.renderer?.getRecordForTranslation?.(candidate);
-        if (recoveredRecord?.element && !recoveredRecord.translationSuppressed) {
-          targetedRecoveryElements.add(recoveredRecord.element);
-        }
+    const addRemovedTranslation = (element) => {
+      const record = this.renderer?.getRecordForTranslation(element);
+      if (record && !record.translationSuppressed) targetedRecoveryElements.add(record.element);
+    };
+    const trackRemoval = (node) => {
+      if (node.nodeType !== 1 || node.isConnected || !this.renderer) return;
+      // A site may strip source attributes before removal. Match by identity
+      // within the detached subtree, including its root and linked table items.
+      const walker = this.document.createTreeWalker(node, getView(this.document).NodeFilter.SHOW_ELEMENT);
+      for (let element = node; element; element = walker.nextNode()) {
+        const source = this.renderer.getRecordForElement(element);
+        if (source) this.pendingRemovedRecords.add(source);
+        else if (element.matches(GENERATED_NODE_SELECTOR)) addRemovedTranslation(element);
       }
     };
     const isGeneratedMutationNode = (node) =>
@@ -681,18 +684,22 @@ export class PageSession {
       if (mutationTarget?.tagName === 'TITLE' && mutationTarget.parentElement === this.document.head) continue;
       if (mutationTarget?.tagName === 'HEAD' && record.type === 'childList' &&
           [...record.addedNodes, ...record.removedNodes].every((node) => node.tagName === 'TITLE')) continue;
-      if (mutationTarget?.closest?.('[data-translight-generated="true"]')) continue;
+      if (mutationTarget?.closest?.(GENERATED_NODE_SELECTOR)) {
+        // A generated table group can lose individual labels while staying connected.
+        if (record.type === 'childList' && mutationTarget.hasAttribute(TABLE_LINK_GROUP_ATTRIBUTE)) {
+          for (const node of record.removedNodes) {
+            if (!node.isConnected) addRemovedTranslation(node);
+          }
+        }
+        continue;
+      }
       if (record.type === 'childList') {
         const added = Array.from(record.addedNodes ?? []).filter((node) => !isGeneratedMutationNode(node));
         const removed = [];
         for (const node of record.removedNodes ?? []) {
           const generated = isGeneratedMutationNode(node);
           if (!generated) removed.push(node);
-          // A node reconnected in this batch has moved. Neither that source
-          // nor its attached label needs missing-node recovery.
-          if (node.isConnected) continue;
-          if (!generated) needsRecordCleanup = true;
-          if (generated || node.querySelector?.(GENERATED_NODE_SELECTOR)) addRemovedTranslationRecovery(node);
+          trackRemoval(node);
         }
         if (!added.length && !removed.length) continue;
         hasRelevantMutation = true;
@@ -747,17 +754,13 @@ export class PageSession {
     // response can be rejected before or after the observer is delivered.
     for (const parent of changedParents) this.renderer?.removeInvalidSegmentGroup(parent);
     if (hasRelevantMutation) this.queue?.invalidateLayout?.();
-    if (needsRecordCleanup) this.pendingMutationNeedsCleanup = true;
     for (const record of targetedSourceRecords) this.pendingMutationSourceRecords.add(record);
     if (targetedRecoveryElements.size) this.scheduleTranslationRecovery(targetedRecoveryElements);
     // Generated-only records cannot disconnect a source or require a new
     // collection. Return before touching an already-debounced host mutation.
     if (!hasRelevantMutation) return;
     if (!this.pendingMutationRoots.size && !this.mutationOverflow) {
-      if (this.pendingMutationNeedsCleanup) {
-        this.pendingMutationNeedsCleanup = false;
-        this.renderer?.pruneDisconnected?.();
-      }
+      this.pruneRemovedSources();
       if (this.pendingMutationSourceRecords.size) {
         const sourceRecords = new Set(this.pendingMutationSourceRecords);
         this.pendingMutationSourceRecords.clear();
@@ -771,18 +774,14 @@ export class PageSession {
       const roots = this.mutationOverflow
         ? [this.document.body ?? this.document.documentElement]
         : [...this.pendingMutationRoots];
-      const cleanupRecords = this.pendingMutationNeedsCleanup;
       const sourceRecords = new Set(this.pendingMutationSourceRecords);
       this.pendingMutationRoots.clear();
       this.mutationOverflow = false;
-      this.pendingMutationNeedsCleanup = false;
       this.pendingMutationSourceRecords.clear();
       // Replacement modes can leave translated segments in unchanged inline
       // nodes while a site updates one sibling. Restore changed records before
       // collecting text so the provider receives the real source text.
-      if (cleanupRecords) {
-        this.renderer?.pruneDisconnected?.();
-      }
+      this.pruneRemovedSources();
       if (sourceRecords.size) this.renderer?.restoreChangedSources?.(sourceRecords);
       const blocks = [];
       const seen = new Set();
@@ -808,8 +807,13 @@ export class PageSession {
         }
         else void this.enqueueBlocks(blocks);
       }
-      if (cleanupRecords) this.renderer?.pruneDisconnected?.();
     }, MUTATION_DEBOUNCE_MS);
+  }
+
+  pruneRemovedSources() {
+    if (!this.pendingRemovedRecords.size) return;
+    this.renderer?.pruneDisconnected(this.pendingRemovedRecords);
+    this.pendingRemovedRecords.clear();
   }
 
   clearRouteSettleTimers() {
@@ -869,6 +873,8 @@ export class PageSession {
     this.routeVisibilityCandidates.clear();
     this.routeVisibilityOverflow = false;
     this.mutationOverflow = false;
+    this.pendingRemovedRecords.clear();
+    this.pendingMutationSourceRecords.clear();
     const retiredQueue = this.queue;
     retiredQueue?.cancel();
     this.retireQueue(retiredQueue);
