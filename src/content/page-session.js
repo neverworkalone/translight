@@ -1,4 +1,4 @@
-import { collectTranslationBlocks, SEGMENT_SELECTOR } from './block-collector.js';
+import { collectTranslationBlocks, isPsnProfilesPage, SEGMENT_SELECTOR } from './block-collector.js';
 import { CACHE_RESULT_BATCH_SIZE, TranslationQueue } from './translation-queue.js';
 import { ChromeTranslateProvider } from '../translation/chrome-provider.js';
 import { MODEL_STATE } from '../translation/model-state.js';
@@ -8,9 +8,8 @@ import { createDefaultSettings, normalizeSettings, TRANSLATION_MODES } from '../
 import { isTranslatableTitle } from './language.js';
 
 const DEFAULT_CONCURRENCY = 3;
-const MUTATION_DEBOUNCE_MS = 100;
+const MUTATION_BATCH_MS = 100;
 const RECOVERY_STABILIZATION_MS = 350;
-const MAX_MUTATION_ROOTS = 64;
 const MAX_ROUTE_VISIBILITY_CANDIDATES = 128;
 const BLOCK_SELECTOR = 'p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,div,section,td,th';
 const CANDIDATE_SELECTOR = `${BLOCK_SELECTOR},${SEGMENT_SELECTOR}`;
@@ -65,6 +64,27 @@ function getClosestBlock(node) {
   return node.parentElement?.closest?.(CANDIDATE_SELECTOR) ?? null;
 }
 
+// Resolve containment at flush time: a descendant can move while the batch
+// is pending. Shared parent paths only need to be checked once per batch.
+function outermostMutationRoots(roots) {
+  if (roots.size < 2) return roots;
+  const covered = new Map();
+  const result = [];
+  for (const root of roots) {
+    if (!root.isConnected) continue;
+    const path = [];
+    let parent = root.parentElement;
+    while (parent && !roots.has(parent) && !covered.has(parent)) {
+      path.push(parent);
+      parent = parent.parentElement;
+    }
+    const nested = roots.has(parent) || covered.get(parent) === true;
+    for (const ancestor of path) covered.set(ancestor, nested);
+    if (!nested) result.push(root);
+  }
+  return result;
+}
+
 export class PageSession {
   constructor({
     generation,
@@ -108,7 +128,6 @@ export class PageSession {
     this.recoveryTimer = null;
     this.pendingMutationRoots = new Set();
     this.pendingRecoveryElements = new Set();
-    this.mutationOverflow = false;
     this.pendingRemovedRecords = new Set();
     this.pendingMutationSourceRecords = new Set();
     this.scrollHandler = null;
@@ -224,7 +243,7 @@ export class PageSession {
       const startupRouteGeneration = this.routeGeneration;
       const initialBlocks = this.collectBlocks(this.document.body, {
         targetLanguage: this.settings.targetLanguage,
-        splitSegments: false
+        probeOnly: true
       });
       const shouldTranslateTitle = this.settings.translatePageTitle || this.legacyTranslatePageTitle;
       const hasTranslatableTitle = shouldTranslateTitle &&
@@ -572,7 +591,6 @@ export class PageSession {
     this.pendingRecoveryElements.clear();
     this.routeVisibilityCandidates.clear();
     this.routeVisibilityOverflow = false;
-    this.mutationOverflow = false;
     this.pendingRemovedRecords.clear();
     this.pendingMutationSourceRecords.clear();
     const view = getView(this.document);
@@ -639,7 +657,6 @@ export class PageSession {
     if (routeChanged || this.routeDecisionPending) {
       if (this.routeDecisionPending) this.routeMutationSeen = true;
       this.pendingMutationRoots.clear();
-      this.mutationOverflow = false;
       this.pendingRemovedRecords.clear();
       this.pendingMutationSourceRecords.clear();
       if (this.mutationTimer != null) clearTimeout(this.mutationTimer);
@@ -650,12 +667,7 @@ export class PageSession {
       return;
     }
     const addMutationRoot = (root) => {
-      if (!root || this.pendingMutationRoots.has(root)) return;
-      if (this.pendingMutationRoots.size >= MAX_MUTATION_ROOTS) {
-        this.mutationOverflow = true;
-        return;
-      }
-      this.pendingMutationRoots.add(root);
+      if (root) this.pendingMutationRoots.add(root);
     };
     let hasRelevantMutation = false;
     const targetedRecoveryElements = new Set();
@@ -769,9 +781,9 @@ export class PageSession {
     for (const record of targetedSourceRecords) this.pendingMutationSourceRecords.add(record);
     if (targetedRecoveryElements.size) this.scheduleTranslationRecovery(targetedRecoveryElements);
     // Generated-only records cannot disconnect a source or require a new
-    // collection. Return before touching an already-debounced host mutation.
+    // collection. Return before touching a pending host mutation.
     if (!hasRelevantMutation) return;
-    if (!this.pendingMutationRoots.size && !this.mutationOverflow) {
+    if (!this.pendingMutationRoots.size) {
       this.pruneRemovedSources();
       if (this.pendingMutationSourceRecords.size) {
         const sourceRecords = new Set(this.pendingMutationSourceRecords);
@@ -780,15 +792,14 @@ export class PageSession {
       }
       return;
     }
-    if (this.mutationTimer != null) clearTimeout(this.mutationTimer);
+    // A continuous stream must not postpone the first batch indefinitely
+    // or retain detached roots until the entire page stops changing.
+    if (this.mutationTimer != null) return;
     this.mutationTimer = setTimeout(() => {
       this.mutationTimer = null;
-      const roots = this.mutationOverflow
-        ? [this.document.body ?? this.document.documentElement]
-        : [...this.pendingMutationRoots];
+      const roots = this.pendingMutationRoots;
+      this.pendingMutationRoots = new Set();
       const sourceRecords = new Set(this.pendingMutationSourceRecords);
-      this.pendingMutationRoots.clear();
-      this.mutationOverflow = false;
       this.pendingMutationSourceRecords.clear();
       // Replacement modes can leave translated segments in unchanged inline
       // nodes while a site updates one sibling. Restore changed records before
@@ -797,10 +808,12 @@ export class PageSession {
       if (sourceRecords.size) this.renderer?.restoreChangedSources?.(sourceRecords);
       const blocks = [];
       const seen = new Set();
-      for (const root of roots) {
-        if (!root?.isConnected) continue;
+      const isPsnProfilesDocument = isPsnProfilesPage(this.document);
+      for (const root of outermostMutationRoots(roots)) {
+        if (!root.isConnected) continue;
         for (const block of this.collectBlocks(root, {
           targetLanguage: this.settings.targetLanguage,
+          isPsnProfilesDocument,
           onExcluded: (element) => this.renderer?.remove(element)
         })) {
           if (!block.element?.isConnected) continue;
@@ -819,7 +832,7 @@ export class PageSession {
         }
         else void this.enqueueBlocks(blocks);
       }
-    }, MUTATION_DEBOUNCE_MS);
+    }, MUTATION_BATCH_MS);
   }
 
   pruneRemovedSources() {
@@ -884,7 +897,6 @@ export class PageSession {
     this.pendingRecoveryElements.clear();
     this.routeVisibilityCandidates.clear();
     this.routeVisibilityOverflow = false;
-    this.mutationOverflow = false;
     this.pendingRemovedRecords.clear();
     this.pendingMutationSourceRecords.clear();
     const retiredQueue = this.queue;

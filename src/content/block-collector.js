@@ -507,19 +507,7 @@ export function isCurrentSegment({element, segment, text}, targetLanguage) {
   return segmentText(element, current) === text && !isLinkGroup(current, text);
 }
 
-function getCandidates(root, {isPsnProfilesDocument = isPsnProfilesPage(root.ownerDocument ?? root)} = {}) {
-  const candidateSelector = isPsnProfilesDocument
-    ? `${CANDIDATE_SELECTOR},${PSNPROFILES_OVERVIEW_LABEL_SELECTOR}`
-    : CANDIDATE_SELECTOR;
-  const candidates = [];
-  if (isElement(root) && root.matches(candidateSelector)) candidates.push(root);
-  candidates.push(...root.querySelectorAll(candidateSelector));
-  return candidates;
-}
-
-function createCandidateDescendantIndex(root, candidates) {
-  const candidateSet = new Set(candidates);
-  const index = new WeakMap();
+function indexCandidateDescendants(root, selector, candidates, index, stopAt) {
   const candidateStack = [];
   const traversalStack = [{
     node: root,
@@ -532,7 +520,8 @@ function createCandidateDescendantIndex(root, candidates) {
     const frame = traversalStack[traversalStack.length - 1];
     if (!frame.entered) {
       frame.entered = true;
-      if (isElement(frame.node) && candidateSet.has(frame.node)) {
+      if (isElement(frame.node) && frame.node.matches(selector)) {
+        candidates.add(frame.node);
         frame.candidate = {
           element: frame.node,
           hasVisibleBlockDescendant: false,
@@ -564,6 +553,7 @@ function createCandidateDescendantIndex(root, candidates) {
         hasSegmentDescendant: candidate.hasSegmentDescendant
       });
       candidateStack.pop();
+      if (stopAt?.(candidate.element)) return;
 
       const parent = candidateStack[candidateStack.length - 1];
       if (parent) {
@@ -579,8 +569,6 @@ function createCandidateDescendantIndex(root, candidates) {
 
     traversalStack.pop();
   }
-
-  return index;
 }
 
 export function hasVisibleBlockDescendant(
@@ -631,25 +619,21 @@ function hasSourceChanged(element, sourceHash) {
 export function collectTranslationBlocks(
   root = globalThis.document?.body,
   {
-    targetLanguage = 'ko', onExcluded, onHidden, splitSegments = true,
+    targetLanguage = 'ko', onExcluded, onHidden, splitSegments = true, probeOnly = false,
+    isPsnProfilesDocument = isPsnProfilesPage(root?.ownerDocument ?? root),
     isActiveSource, isCurrentPresentation, onCurrentSource, onTableLinkedGroup
   } = {}
 ) {
   if (!root || typeof root.querySelectorAll !== 'function') return [];
 
-  const isPsnProfilesDocument = isPsnProfilesPage(root.ownerDocument ?? root);
-  const candidates = getCandidates(root, {isPsnProfilesDocument});
-  const candidateSet = new Set(candidates);
+  const selector = isPsnProfilesDocument
+    ? `${CANDIDATE_SELECTOR},${PSNPROFILES_OVERVIEW_LABEL_SELECTOR}`
+    : CANDIDATE_SELECTOR;
+  const candidateSet = new Set();
+  const candidateDescendantIndex = new WeakMap();
   const blocks = [];
   const previousVisibilityCache = activeVisibilityCache;
   activeVisibilityCache = new WeakMap();
-  let candidateDescendantIndex;
-  try {
-    candidateDescendantIndex = createCandidateDescendantIndex(root, candidates);
-  } catch (error) {
-    activeVisibilityCache = previousVisibilityCache;
-    throw error;
-  }
 
   // Presentation text can be Korean or hidden from normal collection by
   // translate=no highlights. Check it before excluding an existing source.
@@ -753,16 +737,17 @@ export function collectTranslationBlocks(
     const hasSegmentDescendant = indexedDescendants?.hasSegmentDescendant ??
       Boolean(element.querySelector(SEGMENT_SELECTOR));
     const hasNestedBlocks = hasBlockDescendant(element, candidateSet, candidateDescendantIndex);
-    const directText = hasNestedBlocks ? normalizeSourceText(directTextFromNode(element, element)) : '';
-    if (hasNestedBlocks && !directText) return;
-
-    const text = hasNestedBlocks ? directText : normalizeSourceText(textFromNode(element, element));
+    const rawText = hasNestedBlocks ? directTextFromNode(element, element) : textFromNode(element, element);
+    const text = normalizeSourceText(rawText);
+    if (hasNestedBlocks && !text) return;
     if (isExistingSource && matchesPresentation(element, text)) {
       onCurrentSource?.(element);
       return;
     }
     const navigationOptions = hasNestedBlocks ? {directContentOnly: true} : undefined;
-    if (splitSegments && text && !isNavigationLike(element, text, navigationOptions)) {
+    // Plain text without line breaks has no possible segment boundary.
+    const canSplit = element.childElementCount > 0 || rawText.includes('\n');
+    if (splitSegments && canSplit && text && !isNavigationLike(element, text, navigationOptions)) {
       const segments = collectSegments(element, targetLanguage);
       if (segments.length) {
         excludeExisting();
@@ -808,7 +793,16 @@ export function collectTranslationBlocks(
 
   let sortedBlocks;
   try {
-    for (const element of candidates) processCandidate(element);
+    // The startup probe needs only one eligible block. As each subtree
+    // closes its descendant flags are final, even inside a large container.
+    // Normal collection still reconciles sources in document order.
+    const stopAt = probeOnly ? (element) => {
+      processCandidate(element);
+      return blocks.length > 0;
+    } : null;
+    indexCandidateDescendants(root, selector, candidateSet, candidateDescendantIndex, stopAt);
+    if (probeOnly) return blocks;
+    for (const element of candidateSet) processCandidate(element);
 
     sortedBlocks = blocks.sort((left, right) => {
       const first = left.segment?.items[0];
