@@ -5,12 +5,15 @@ Fixture: ../fixtures/grid-layout-safety-repro.html and
 
 ## Prerequisites
 
-Start the Vite development server from the repository root with npm run dev.
+Use the [CFT runner](cft-runner.md) with a clean checkout and dependencies installed.
 
 ## Run
 
-Open http://127.0.0.1:5173/tests/fixtures/grid-layout-safety-repro.html
-in Chrome.
+```sh
+npm run test:metacritic:chrome -- --scenario=fixture \
+  --url=http://127.0.0.1:5173/tests/fixtures/grid-layout-safety-repro.html \
+  --chrome="/path/to/Google Chrome for Testing"
+```
 
 ## Scenario and expected result
 
@@ -24,6 +27,12 @@ The repaired case must report external placement without overlap, clipping, or
 host layout movement for the unsafe cases; visible anchored fallback text with
 the source hidden; a safe re-evaluation after the responsive transition;
 restoredAfterStop: true; and testPassed: true.
+
+The two `gridCleanup` cases check the gap to following content beneath two
+anchored labels. Both labels must fit below their sources and above that
+content. After cleanup, `unchanged` must recover the initial static position
+and 7px gap with their original priorities. The `edited` case must retain
+the site's sticky position and 57px gap. Both must report `passed: true`.
 
 ## Cleanup and limitations
 
