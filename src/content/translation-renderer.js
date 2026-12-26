@@ -1917,6 +1917,43 @@ function gridLayoutPlacementMatches(record, kind) {
   return placement.gridParent === element.parentElement && placement.anchor?.parentNode;
 }
 
+// Build the index lazily for each parent, and only for this synchronous batch.
+// Keep the first match in DOM order, as with the source-local descendant search.
+function createTranslationLookup(sessionId) {
+  const childrenByParent = new Map();
+  const firstByAnchor = new Map();
+  function findChild(parent, sourceId) {
+    if (!parent?.isConnected) return null;
+    let children = childrenByParent.get(parent);
+    if (!children) {
+      children = new Map();
+      for (const child of parent.children) {
+        if (!child.matches(TRANSLATION_TAG) || child.getAttribute(SESSION_ATTRIBUTE) !== sessionId) continue;
+        const id = child.getAttribute(SOURCE_ATTRIBUTE);
+        if (!children.has(id)) children.set(id, child);
+      }
+      childrenByParent.set(parent, children);
+    }
+    return children.get(sourceId);
+  }
+  return ({translation, element, sourceId, placement}) => {
+    if (translation.isConnected) return translation;
+    const matches = (candidate) => candidate?.isConnected &&
+      candidate.getAttribute(SOURCE_ATTRIBUTE) === sourceId &&
+      candidate.getAttribute(SESSION_ATTRIBUTE) === sessionId;
+    for (const candidate of element.querySelectorAll(TRANSLATION_TAG)) {
+      if (matches(candidate)) return candidate;
+    }
+    const sibling = findChild(element.parentElement, sourceId) ?? findChild(placement?.group?.element, sourceId);
+    if (sibling) return sibling;
+    const anchor = placement?.anchor;
+    if (!anchor?.isConnected) return null;
+    if (!firstByAnchor.has(anchor)) firstByAnchor.set(anchor, anchor.querySelector(TRANSLATION_TAG));
+    const placed = firstByAnchor.get(anchor);
+    return matches(placed) ? placed : findChild(anchor.parentElement, sourceId);
+  };
+}
+
 export class TranslationRenderer {
   constructor({document = globalThis.document, sessionId, settings = DEFAULT_SETTINGS, requestLinkTranslations}) {
     if (!document) throw new Error('TranslationRenderer requires a document.');
@@ -2529,13 +2566,14 @@ export class TranslationRenderer {
 
   pruneMissingTranslations() {
     const missing = [];
+    const findConnected = createTranslationLookup(this.sessionId);
     for (const record of this.records.values()) {
       // Translation-only replacement intentionally removes the generated
       // translation node, so the replaced source text is the live result in
       // that mode. Every other presentation needs its generated node to stay
       // connected; hosts such as SPA renderers may remove it while reusing
       // the source element for a new route.
-      const hasLivePresentation = record.replaced || this.getConnectedTranslation(record);
+      const hasLivePresentation = record.replaced || findConnected(record);
       if (record.element?.isConnected !== false && !hasLivePresentation) {
         missing.push(record.element);
       }
@@ -2680,26 +2718,6 @@ export class TranslationRenderer {
     for (const record of this.records.values()) record.recoveryAttempts = 0;
   }
 
-  getConnectedTranslation(record) {
-    if (record?.translation?.isConnected) return record.translation;
-    const isMatchingTranslation = (candidate) => candidate?.isConnected &&
-      candidate.matches?.(TRANSLATION_TAG) &&
-      candidate.getAttribute?.(SOURCE_ATTRIBUTE) === record?.sourceId &&
-      candidate.getAttribute?.(SESSION_ATTRIBUTE) === this.sessionId;
-    const descendant = Array.from(record?.element?.querySelectorAll?.(TRANSLATION_TAG) ?? [])
-      .find(isMatchingTranslation);
-    if (descendant) return descendant;
-    const sourceSibling = Array.from(record?.element?.parentElement?.children ?? []).find(isMatchingTranslation);
-    if (sourceSibling) return sourceSibling;
-    const tableLinkedTranslation = Array.from(
-      record?.placement?.group?.element?.children ?? []
-    ).find(isMatchingTranslation);
-    if (tableLinkedTranslation) return tableLinkedTranslation;
-    const placedTranslation = record?.placement?.anchor?.querySelector?.(TRANSLATION_TAG);
-    if (placedTranslation && isMatchingTranslation(placedTranslation)) return placedTranslation;
-    return Array.from(record?.placement?.anchor?.parentElement?.children ?? []).find(isMatchingTranslation) ?? null;
-  }
-
   rebindDisconnectedRecord(record) {
     if (record?.placement?.kind !== STABLE_LIST_SIBLING_PLACEMENT) return null;
     const anchor = record.placement.anchor;
@@ -2739,7 +2757,7 @@ export class TranslationRenderer {
     return replacement;
   }
 
-  getRecoveryState(record, targetLanguage = 'ko') {
+  getRecoveryState(record, targetLanguage = 'ko', findConnected = createTranslationLookup(this.sessionId)) {
     if (!record || (record.replaced && record.translationSuppressed)) return 'not-recoverable';
     if (!record.element?.isConnected) return 'disconnected';
     // While a replacement is detached for a pending edit, retain the
@@ -2747,9 +2765,20 @@ export class TranslationRenderer {
     if (record.translationSuppressed && record.pendingHash) {
       return 'not-recoverable';
     }
-    const connectedTranslation = this.getConnectedTranslation(record);
+    const connectedTranslation = findConnected(record);
     if (connectedTranslation) {
-      record.translation = connectedTranslation;
+      if (connectedTranslation !== record.translation) {
+        const external = gridLayoutExternalSources.get(record.translation);
+        if (external) {
+          external.group.nodes.get(record.element).translation = connectedTranslation;
+          // A source move may already have rebuilt the order without this label.
+          external.group.orderDirty = true;
+          this.scheduleGridExternalGroupSync(external.group);
+          gridLayoutExternalSources.delete(record.translation);
+          gridLayoutExternalSources.set(connectedTranslation, external);
+        }
+        record.translation = connectedTranslation;
+      }
       return 'connected';
     }
     // In translation-first replacement layouts the missing node holds the
@@ -2783,8 +2812,9 @@ export class TranslationRenderer {
 
   getMissingTranslations({targetLanguage = 'ko'} = {}) {
     const missing = [];
+    const findConnected = createTranslationLookup(this.sessionId);
     for (const record of this.records.values()) {
-      const state = this.getRecoveryState(record, targetLanguage);
+      const state = this.getRecoveryState(record, targetLanguage, findConnected);
       if (state === 'ready' || state === 'invalid' || state === 'changed') {
         missing.push(record.element);
       }
@@ -2795,22 +2825,35 @@ export class TranslationRenderer {
   restoreMissingTranslations({elements, targetLanguage = 'ko'} = {}) {
     const restored = [];
     const invalid = [];
-    const candidates = elements ?? this.getMissingTranslations({targetLanguage});
+    const ready = [];
+    const detachedGridLabels = [];
+    const findConnected = createTranslationLookup(this.sessionId);
+    const candidates = elements ?? Array.from(this.records.values(), (record) => record.element);
+    // Resolve clones and unlink missing grid entries before any insertion can
+    // use a detached neighbor as its reference.
     for (const element of candidates) {
       const record = this.recordsByElement.get(element);
-      const state = this.getRecoveryState(record, targetLanguage);
-      if (state === 'connected') continue;
-      if (state === 'ready') {
-        if (record.translationSuppressed) {
-          this.applyRecordPresentation(record);
-        } else {
-          record.recoveryAttempts = (record.recoveryAttempts ?? 0) + 1;
-          this.withSiteVisibility(element, () => this.relocateRecord(record));
-        }
-        if (record.replaced || record.translation?.isConnected) restored.push(element);
-        continue;
+      const state = this.getRecoveryState(record, targetLanguage, findConnected);
+      if (record?.placement?.kind === GRID_LAYOUT_EXTERNAL_PLACEMENT && !record.translation.isConnected) {
+        detachedGridLabels.push(record.translation);
       }
+      if (state === 'ready') ready.push(record);
       if (state === 'invalid' || state === 'changed') invalid.push(element);
+    }
+    // Updating the grid index can reconcile a whole group. Do this after
+    // adopting all its clones so the group only needs to be rebuilt once.
+    for (const label of detachedGridLabels) removeGridLayoutExternalTranslation(label);
+    for (const record of ready) {
+      // Restoring one table label can reconnect its entire group.
+      if (record.translation.isConnected) continue;
+      const {element} = record;
+      if (record.translationSuppressed) {
+        this.applyRecordPresentation(record);
+      } else {
+        record.recoveryAttempts = (record.recoveryAttempts ?? 0) + 1;
+        this.withSiteVisibility(element, () => this.relocateRecord(record));
+      }
+      if (record.replaced || record.translation.isConnected) restored.push(element);
     }
     return {restored, invalid};
   }
@@ -2968,10 +3011,10 @@ export class TranslationRenderer {
     return true;
   }
 
-  pruneDisconnected() {
+  pruneDisconnected(records = this.records.values()) {
     const reservationParents = new Set();
-    for (const record of this.records.values()) {
-      if (record.element?.isConnected !== false) continue;
+    for (const record of records) {
+      if (record.element.isConnected || this.recordsByElement.get(record.element) !== record) continue;
       if (this.rebindDisconnectedRecord(record)) continue;
       this.removeRecord(record, reservationParents);
     }

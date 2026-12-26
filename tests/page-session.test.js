@@ -4251,12 +4251,8 @@ describe('PageSession', () => {
     });
 
     await session.start();
-    const originalPrune = session.renderer.pruneDisconnected.bind(session.renderer);
-    let pruneVisits = 0;
-    vi.spyOn(session.renderer, 'pruneDisconnected').mockImplementation(function () {
-      pruneVisits += this.records.size;
-      return originalPrune();
-    });
+    const prune = vi.spyOn(session.renderer, 'pruneDisconnected');
+    const visits = countVisits(session.renderer.records, 'values');
 
     const createGeneratedRecords = (count) => Array.from({length: count}, (_, index) => {
       const source = document.createElement('p');
@@ -4276,12 +4272,12 @@ describe('PageSession', () => {
       };
     });
     const handleGeneratedBatches = (count) => {
-      pruneVisits = 0;
       const records = createGeneratedRecords(count);
       for (let index = 0; index < records.length; index += 3) {
         session.handleMutations(records.slice(index, index + 3));
       }
-      return pruneVisits;
+      expect(prune).not.toHaveBeenCalled();
+      return visits();
     };
 
     try {
@@ -4312,9 +4308,11 @@ describe('PageSession', () => {
       }]);
       await wait(120);
 
-      expect(pruneVisits).toBeGreaterThan(0);
+      expect(prune).toHaveBeenCalledTimes(1);
+      expect(visits()).toBe(0);
       expect(session.renderer.hasRecord(seed)).toBe(false);
     } finally {
+      prune.mockRestore();
       session.stop({notify: false});
     }
   });
@@ -4362,6 +4360,185 @@ describe('PageSession', () => {
       session.stop({notify: false});
     }
   });
+
+  // Track elements actually enumerated, including labels inserted earlier in a batch.
+  function countVisits(collection, method = Symbol.iterator) {
+    const iterate = collection[method].bind(collection);
+    let visits = 0;
+    vi.spyOn(collection, method).mockImplementation(function* () {
+      for (const item of iterate()) {
+        visits += 1;
+        yield item;
+      }
+    });
+    return () => visits;
+  }
+
+  it.each([100, 200])('bounds observed batch recovery and local deletions among %i records', async (count) => {
+    document.body.innerHTML = '<aside><span>•</span></aside><div><aside><span>•</span></aside></div>' +
+      '<main lang="en">' + Array.from({length: count}, (_, i) =>
+        `<p>This is English story number ${i}.</p>`).join('') + '</main>';
+    const main = document.querySelector('main');
+    const sources = [...main.children];
+    const translate = vi.fn(async (text) => `한글 번역 ${text.match(/\d+/)[0]}.`);
+    const session = new PageSession({
+      generation: 80, document, provider: makeProvider({translate}), settings: {translatePageTitle: false}
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      await vi.advanceTimersByTimeAsync(500);
+      const {renderer} = session;
+      const labels = [...main.querySelectorAll('translight-translation')];
+      expect(labels).toHaveLength(count);
+      const visits = countVisits(renderer.records, 'values');
+      for (const span of document.querySelectorAll('aside > span')) {
+        span.remove();
+        await vi.advanceTimersByTimeAsync(500);
+        expect.soft(visits()).toBe(0);
+      }
+
+      const collect = vi.spyOn(session, 'collectBlocks');
+      const recovery = vi.spyOn(session, 'recoverMissingTranslations');
+      const checked = vi.spyOn(renderer, 'getRecoveryState');
+      const siblings = countVisits(main.children);
+      const matches = Element.prototype.matches;
+      let comparisons = 0;
+      vi.spyOn(Element.prototype, 'matches').mockImplementation(function (selector) {
+        if (selector === 'translight-translation' && this.tagName === 'P') comparisons += 1;
+        return matches.call(this, selector);
+      });
+      for (const label of labels) label.remove();
+      await vi.advanceTimersByTimeAsync(349);
+      expect(main.childElementCount).toBe(count);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(main.childElementCount).toBe(count * 2);
+      await vi.advanceTimersByTimeAsync(500);
+      // K missing labels and S siblings allow one parent scan plus one lookup per source.
+      expect(checked).toHaveBeenCalledTimes(count);
+      expect.soft(siblings()).toBeLessThanOrEqual(count);
+      expect.soft(comparisons).toBeLessThanOrEqual(count);
+      expect(recovery).toHaveBeenCalledTimes(1);
+      expect(collect).not.toHaveBeenCalled();
+      expect(translate).toHaveBeenCalledTimes(count);
+      expect(main.childElementCount).toBe(count * 2);
+      expect(sources.every((source, i) =>
+        main.children[2 * i] === source && source.nextSibling === labels[i] &&
+        source.textContent === `This is English story number ${i}.` &&
+        labels[i].textContent === `한글 번역 ${i}.` &&
+        source.dataset.translightSourceId === labels[i].dataset.translightSourceId
+      )).toBe(true);
+      sources[0].remove();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(labels[0].isConnected).toBe(false);
+      expect(renderer.records.size).toBe(count - 1);
+      expect(visits()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.restoreAllMocks();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks detached subtrees after a source reconnects during the debounce', async () => {
+    document.body.innerHTML = '<div lang="en"><article><p>First story.</p><p>Second story.</p></article></div>';
+    const [firstSource, secondSource] = document.querySelectorAll('p');
+    const session = new PageSession({
+      generation: 80, document, provider: makeProvider(), settings: {translatePageTitle: false}
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      const record = session.renderer.getRecordForElement(firstSource);
+      const other = secondSource.nextSibling;
+      const host = document.querySelector('div');
+      const button = document.createElement('button');
+      button.textContent = '사이트 버튼';
+      secondSource.append(button);
+      host.firstChild.remove();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(session.renderer.records.size).toBe(2);
+      host.append(firstSource);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(session.renderer.records.size).toBe(1);
+      expect(session.renderer.getRecordForElement(firstSource)).toBe(record);
+      expect(firstSource.nextSibling).toBe(record.translation);
+      expect(other.parentNode).toBeNull();
+      expect(secondSource.lastChild).toBe(button);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([['grid', 15], ['grid', 30], ['reconnected grid', 3], ['table', 3]])(
+    'keeps connected clones in order during %s batch recovery (%i labels)', async (kind, count) => {
+      const grid = kind !== 'table';
+      const items = Array.from({length: count}, (_, i) => grid
+        ? `<div style="display:flex">First source item ${i}.</div>`
+        : `<nobr><a href="#item${i}">First source item ${i}.</a></nobr>`).join('');
+      document.body.innerHTML = '<article lang="en">' + (grid
+        ? `<div style="display:grid;grid-template-columns:300px;grid-template-rows:${'30px '.repeat(count)}">${items}</div>`
+        : `<table><tbody><tr><td>${items}</td></tr></tbody></table>`) +
+        '<aside translate="no">Tail</aside></article>';
+      const host = document.querySelector('article');
+      const tail = host.lastChild;
+      const sources = [...host.querySelectorAll(grid ? 'div > div' : 'nobr')];
+      const translate = vi.fn(async (text) => `번역 ${text.match(/\d+/)[0]}`);
+      const session = new PageSession({
+        generation: 80, document, provider: makeProvider({translate}), settings: {translatePageTitle: false}
+      });
+      vi.useFakeTimers();
+      try {
+        await session.start();
+        await vi.advanceTimersByTimeAsync(500);
+        const records = sources.map((source) => session.renderer.getRecordForElement(source));
+        const labels = records.map((record) => record.translation);
+        const parent = labels[0].parentElement;
+        expect(parent).toBe(grid ? host : host.querySelector('[data-translight-table-link-group]'));
+        const container = sources[0].parentElement;
+        const visitSources = countVisits(container.children);
+        const visitLabels = countVisits(parent.children);
+        const queries = vi.spyOn(container, 'querySelector');
+        const order = vi.spyOn(Node.prototype, 'compareDocumentPosition');
+        for (const [i, label] of labels.entries()) {
+          if (i % 3 === 1) {
+            labels[i] = label.cloneNode(true);
+            label.replaceWith(labels[i]);
+          } else label.remove();
+        }
+        // Reattaching a source also invalidates the grid order index while the labels are missing.
+        if (kind === 'reconnected grid') container.append(sources.at(-1));
+        await vi.advanceTimersByTimeAsync(500);
+        // The grid host also contains the grid and the site's trailing aside.
+        expect(visitSources()).toBeLessThanOrEqual(grid ? count : count + 1);
+        expect(visitLabels()).toBeLessThanOrEqual(count / 3 + (grid ? 2 : 0));
+        if (grid) {
+          expect(queries.mock.calls.filter(([selector]) => selector === 'translight-translation').length)
+            .toBeLessThanOrEqual(1);
+          expect(order.mock.calls.length).toBeLessThanOrEqual(5 * count * Math.ceil(Math.log2(count + 1)));
+        }
+        const live = [...host.querySelectorAll('translight-translation')];
+        expect(live).toHaveLength(count);
+        expect(live.map((label) => label.textContent)).toEqual(sources.map((_, i) => `번역 ${i}`));
+        expect(records.every((record, i) =>
+          record.translation === labels[i] && live[i] === labels[i] && labels[i].parentElement === parent &&
+          record.recoveryAttempts === (i % 3 === 1 ? 0 : 1)
+        )).toBe(true);
+        expect(host.lastChild).toBe(tail);
+        expect(translate).toHaveBeenCalledTimes(count);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.restoreAllMocks();
+        session.stop({notify: false});
+        vi.useRealTimers();
+      }
+      expect(host.querySelector('translight-translation')).toBeNull();
+      expect(tail.textContent).toBe('Tail');
+    }
+  );
 
   it('recovers a removed translation without scanning unrelated records', async () => {
     document.body.innerHTML = Array.from({length: 120}, (_, index) =>
