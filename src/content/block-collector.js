@@ -847,7 +847,7 @@ function hasNonSegmentBlockDescendant(element, candidateSet, descendantIndex) {
 
 export function collectTranslationBlocks(
   root = globalThis.document?.body,
-  {targetLanguage = 'ko', onExcluded, onHidden, splitSegments = true, isActiveSource} = {}
+  {targetLanguage = 'ko', onExcluded, onHidden, splitSegments = true, isActiveSource, isCurrentPresentation} = {}
 ) {
   if (!root || typeof root.querySelectorAll !== 'function') return [];
 
@@ -864,6 +864,13 @@ export function collectTranslationBlocks(
     activeVisibilityCache = previousVisibilityCache;
     throw error;
   }
+
+  // Presentation text can be Korean or hidden from normal collection by
+  // translate=no highlights. Check it before excluding an existing source.
+  const matchesPresentation = (element, text) => {
+    const hash = element.getAttribute(PRESENTATION_HASH_ATTRIBUTE);
+    return hash && (isCurrentPresentation?.(element) ?? hash === hashSourceText(text));
+  };
 
   const processCandidate = (element, {allowSegmentation = splitSegments} = {}) => {
     if (!isElement(element)) return;
@@ -913,6 +920,7 @@ export function collectTranslationBlocks(
         }
 
         const itemText = normalizeSourceText(textFromNode(item, item));
+        if (itemIsExistingSource && matchesPresentation(item, itemText)) continue;
         if (itemText.length < 2 || !hasLettersOrNumbers(itemText) ||
             !isTranslatableBlock(item, itemText, targetLanguage)) {
           excludeExistingItem();
@@ -922,7 +930,6 @@ export function collectTranslationBlocks(
 
         const itemSourceHash = hashSourceText(itemText);
         if (itemIsExistingSource && !item.getAttribute(SOURCE_HASH_ATTRIBUTE)) continue;
-        if (itemIsExistingSource && item.getAttribute(PRESENTATION_HASH_ATTRIBUTE) === itemSourceHash) continue;
         if (itemIsExistingSource && item.getAttribute(SOURCE_HASH_ATTRIBUTE) === itemSourceHash) continue;
         if (itemIsExistingSource) item.setAttribute(PENDING_SOURCE_HASH_ATTRIBUTE, itemSourceHash);
 
@@ -951,6 +958,7 @@ export function collectTranslationBlocks(
     if (hasNestedBlocks && !directText) return;
 
     const text = hasNestedBlocks ? directText : normalizeSourceText(textFromNode(element, element));
+    if (isExistingSource && matchesPresentation(element, text)) return;
     const segmentationText = hasNestedBlocks ? directText : text;
     const navigationOptions = hasNestedBlocks ? {directContentOnly: true} : undefined;
     if (allowSegmentation && segmentationText && !isNavigationLike(element, segmentationText, navigationOptions)) {
@@ -970,7 +978,6 @@ export function collectTranslationBlocks(
     }
     const sourceHash = hashSourceText(text);
     if (isExistingSource && !element.getAttribute(SOURCE_HASH_ATTRIBUTE)) return;
-    if (isExistingSource && element.getAttribute(PRESENTATION_HASH_ATTRIBUTE) === sourceHash) return;
     if (isExistingSource && element.getAttribute(SOURCE_HASH_ATTRIBUTE) === sourceHash) return;
     if (isExistingSource) element.setAttribute(PENDING_SOURCE_HASH_ATTRIBUTE, sourceHash);
 

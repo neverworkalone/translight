@@ -2128,6 +2128,165 @@ describe('PageSession', () => {
     expect(document.querySelector('#source').textContent).toBe('Visit OpenAI team docs');
   });
 
+  it.each(Object.values(TRANSLATION_MODES).flatMap((mode) =>
+    ['highlight', 'none'].map((style) => [mode, style])
+  ))('keeps observed Korean output stable in %s with %s, including cache hits', async (translationMode, displayStyle) => {
+    const original = 'This is a beautiful day.';
+    const translated = '오늘은 좋은 날입니다.';
+    const markup = `<main lang="en"><p>${original}</p></main>`;
+    document.body.innerHTML = markup;
+    const main = document.querySelector('main');
+    const expected = {
+      'original-translation': [original, translated],
+      'translation-original': [translated, original],
+      'translation-only': [translated]
+    }[translationMode];
+    const displayed = () => [...main.children].map((element) => element.textContent);
+    const translate = vi.fn(async () => translated);
+    const statuses = [];
+    const session = new PageSession({
+      generation: 70,
+      document,
+      observe: true,
+      settings: {translationMode, displayStyle, translatePageTitle: false},
+      provider: makeProvider({translate}),
+      sendStatus: ({status}) => statuses.push(status)
+    });
+    const writes = [];
+    const observer = new MutationObserver((records) => writes.push(...records));
+    const recover = vi.spyOn(session, 'recoverMissingTranslations');
+    vi.useFakeTimers();
+    try {
+      for (let run = 0; run < 2; run += 1) {
+        statuses.length = 0;
+        await session.start();
+        expect(displayed()).toEqual(expected);
+        expect(session.mutationTimer).toBeNull();
+        expect(session.recoveryTimer).toBeNull();
+        observer.observe(main, {subtree: true, childList: true, characterData: true, attributes: true});
+        const initialStatuses = [...statuses];
+        expect(statuses.filter((status) => status === 'ACTIVE')).toHaveLength(1);
+        for (const delay of [110, 350, 400]) {
+          await vi.advanceTimersByTimeAsync(delay);
+          expect(displayed()).toEqual(expected);
+        }
+        // A wider host rescan must recognize a live replacement, too.
+        main.setAttribute('lang', 'en-US');
+        await vi.advanceTimersByTimeAsync(500);
+        expect(displayed()).toEqual(expected);
+        expect(writes.filter((record) => record.target !== main || record.attributeName !== 'lang')).toHaveLength(0);
+        expect(translate.mock.calls.map(([text]) => text)).toEqual([original]);
+        expect(session.translatedCount).toBe(1);
+        expect(statuses).toEqual(initialStatuses);
+        expect(recover).not.toHaveBeenCalled();
+        observer.disconnect();
+        session.stop();
+        main.setAttribute('lang', 'en');
+        expect(document.body.innerHTML).toBe(markup);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    } finally {
+      observer.disconnect();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['translation-only', 'highlight'],
+    ['translation-original', 'highlight'],
+    ['translation-original', 'none']
+  ])('handles a site edit in the same observer batch as %s writes with %s', async (translationMode, displayStyle) => {
+    const markup = '<main lang="en"><p>This is a <em>beautiful</em> day.<span translate="no">Label</span></p></main>';
+    document.body.innerHTML = markup;
+    const inline = document.querySelector('em').firstChild;
+    const label = document.querySelector('[translate="no"]');
+    const calls = [];
+    const result = '오늘은 산책하기에 정말 좋은 날입니다.';
+    const session = new PageSession({
+      generation: 70,
+      document,
+      settings: {translationMode, displayStyle, translatePageTitle: false},
+      provider: makeProvider({
+        translate: async (text) => {
+          calls.push(text);
+          return calls.length === 1 ? '오늘은 좋은 날입니다.' : result;
+        }
+      })
+    });
+    const batches = vi.spyOn(session, 'handleMutations');
+    // Deliver the site edit before PageSession's observer receives the insertion.
+    const site = new MutationObserver(() => {
+      site.disconnect();
+      inline.data = 'wonderful';
+    });
+    site.observe(document.querySelector('main'), {subtree: true, childList: true});
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      expect(batches.mock.calls.some(([records]) =>
+        records.filter(({type, target}) => type === 'characterData' && target === inline).length >= 2
+      )).toBe(true);
+      await vi.advanceTimersByTimeAsync(960);
+      expect(calls).toEqual(['This is a beautiful day.', 'This is a wonderful day.']);
+      expect(session.translatedCount).toBe(2);
+      expect(document.querySelector('p').textContent).toBe(result + 'Label');
+      expect(label.textContent).toBe('Label');
+      expect([...document.querySelectorAll('translight-translation')].map((el) => el.textContent))
+        .toEqual(translationMode === 'translation-only' ? [] : ['This is a wonderful day.']);
+      session.stop();
+      expect(document.body.innerHTML).toBe(markup.replace('beautiful', 'wonderful'));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      site.disconnect();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([50, 100])('bounds observer work for %i highlighted inline replacements', async (count) => {
+    document.body.innerHTML = `<main lang="en"><p>${'<em>English word </em>'.repeat(count)}</p></main>`;
+    const translated = '좋은 날입니다. '.repeat(count).trim();
+    const session = new PageSession({
+      generation: 70,
+      document,
+      settings: {translationMode: 'translation-original', displayStyle: 'highlight', translatePageTitle: false},
+      provider: makeProvider({translate: async () => translated})
+    });
+    let observed = 0;
+    let reads = 0;
+    let styles = 0;
+    const handle = session.handleMutations.bind(session);
+    const nodeValue = vi.spyOn(Node.prototype, 'nodeValue', 'get');
+    const style = vi.spyOn(window, 'getComputedStyle');
+    vi.spyOn(session, 'handleMutations').mockImplementation((records) => {
+      observed += records.length;
+      const before = nodeValue.mock.calls.length;
+      const beforeStyles = style.mock.calls.length;
+      handle(records);
+      reads += nodeValue.mock.calls.length - before;
+      styles += style.mock.calls.length - beforeStyles;
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      const collect = vi.spyOn(session, 'collectBlocks');
+      await vi.advanceTimersByTimeAsync(860);
+      expect(observed).toBeGreaterThanOrEqual(count);
+      // Per inline node: one text write and three childList records for wrapping.
+      expect(observed).toBeLessThanOrEqual(4 * count + 5);
+      expect(reads).toBeLessThanOrEqual(2 * count);
+      expect(styles).toBe(0);
+      expect(collect).not.toHaveBeenCalled();
+      expect(document.querySelector('p').textContent).toBe(translated);
+    } finally {
+      nodeValue.mockRestore();
+      style.mockRestore();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('applies mode changes without calling the provider again', async () => {
     document.body.innerHTML = '<p>Mode paragraph.</p>';
     let calls = 0;

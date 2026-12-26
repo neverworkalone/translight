@@ -1549,7 +1549,7 @@ function normalizeSourceText(value) {
 function collectSourceText(
   element,
   mixedContent = false,
-  {includeReplacementText = false, includeText = true} = {}
+  {replacementWrappers, includeText = true} = {}
 ) {
   const nodes = [];
   const textParts = [];
@@ -1562,13 +1562,12 @@ function collectSourceText(
       }
       if (child.nodeType !== 1) continue;
       if (isHidden(child, {includeAncestors: false})) continue;
-      if (isExcluded(child)) continue;
-      if (child.matches(GENERATED_SELECTOR)) {
-        if (includeReplacementText && child.matches(`[${REPLACEMENT_TEXT_ATTRIBUTE}="${GENERATED_VALUE}"]`)) {
-          visit(child);
-        }
+      // Only this record's highlight spans may bypass their own translate=no.
+      if (replacementWrappers?.has(child)) {
+        visit(child);
         continue;
       }
+      if (isExcluded(child) || child.matches(GENERATED_SELECTOR)) continue;
       if (child.matches(SEGMENT_SELECTOR)) continue;
       if (mixedContent && child.matches(BLOCK_SELECTOR)) continue;
       if (child.tagName.toLowerCase() === 'br') {
@@ -1584,14 +1583,6 @@ function collectSourceText(
 
 function collectSourceTextNodes(element, mixedContent = false, options = {}) {
   return collectSourceText(element, mixedContent, {...options, includeText: false}).nodes;
-}
-
-function setSourceTextNodes(nodes, values) {
-  if (!nodes.length) return;
-  const nextValues = Array.isArray(values) ? values : [values];
-  nodes.forEach((node, index) => {
-    node.nodeValue = String(nextValues[index] ?? '');
-  });
 }
 
 function textNodeShape(value) {
@@ -1961,6 +1952,7 @@ export class TranslationRenderer {
     this.sessionId = sessionId;
     this.records = new Map();
     this.recordsByElement = new WeakMap();
+    this.replacementWrites = null;
     this.tableLinkedGroups = new WeakMap();
     const ResizeObserverClass = document.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
     this.layoutRecordsByTarget = new Map();
@@ -2222,6 +2214,42 @@ export class TranslationRenderer {
     return hashSourceText(sourceText) === sourceHash;
   }
 
+  setSourceTextNodes(nodes, values) {
+    this.replacementWrites ??= new WeakMap();
+    nodes.forEach((node, index) => {
+      const value = String(values[index] ?? '');
+      this.replacementWrites.set(node, {...this.replacementWrites.get(node), value});
+      node.nodeValue = value;
+    });
+  }
+
+  moveReplacementNode(node, parent, before = null) {
+    this.replacementWrites ??= new WeakMap();
+    this.replacementWrites.set(node, {
+      ...this.replacementWrites.get(node), from: node.parentNode, to: parent
+    });
+    if (parent) parent.insertBefore(node, before);
+    else node.remove();
+  }
+
+  // Match individual writes only for the next observer delivery. A site can
+  // overwrite the very same text node before that delivery.
+  takeReplacementWrites() {
+    const writes = this.replacementWrites;
+    this.replacementWrites = null;
+    if (!writes) return null;
+    return ({type, target, addedNodes, removedNodes}) => {
+      if (type === 'characterData') {
+        const value = writes.get(target)?.value;
+        return value !== undefined && value === target.nodeValue;
+      }
+      if (type !== 'childList' || addedNodes.length + removedNodes.length !== 1) return false;
+      return addedNodes.length
+        ? writes.get(addedNodes[0])?.to === target
+        : writes.get(removedNodes[0])?.from === target;
+    };
+  }
+
   unwrapReplacementText(record) {
     const wrappers = record.replacementWrappers?.length
       ? record.replacementWrappers
@@ -2231,8 +2259,8 @@ export class TranslationRenderer {
     for (const wrapper of wrappers) {
       if (!wrapper?.parentNode) continue;
       const parent = wrapper.parentNode;
-      while (wrapper.firstChild) parent.insertBefore(wrapper.firstChild, wrapper);
-      wrapper.remove();
+      while (wrapper.firstChild) this.moveReplacementNode(wrapper.firstChild, parent, wrapper);
+      this.moveReplacementNode(wrapper, null);
     }
     record.replacementWrappers = [];
     record.replacementWrapper = null;
@@ -2244,8 +2272,8 @@ export class TranslationRenderer {
     wrapper.setAttribute('translate', 'no');
     wrapper.setAttribute(REPLACEMENT_TEXT_ATTRIBUTE, GENERATED_VALUE);
     wrapper.setAttribute(SESSION_ATTRIBUTE, this.sessionId);
-    node.parentNode.insertBefore(wrapper, node);
-    wrapper.appendChild(node);
+    this.moveReplacementNode(wrapper, node.parentNode, node);
+    this.moveReplacementNode(node, wrapper);
     record.replacementWrappers ??= [];
     record.replacementWrappers.push(wrapper);
     record.replacementWrapper ??= wrapper;
@@ -2260,16 +2288,23 @@ export class TranslationRenderer {
     segment.remove();
   }
 
+  isCurrentPresentation(element) {
+    const record = this.recordsByElement.get(element);
+    if (!record?.replaced) return false;
+    const currentNodes = collectSourceTextNodes(record.element, record.mixedContent, {
+      replacementWrappers: new Set(record.replacementWrappers)
+    });
+    const values = record.presentedTextNodeValues;
+    return currentNodes.length === values.length &&
+      currentNodes.every((node, index) => node.nodeValue === values[index]);
+  }
+
   restoreSourceText(record, {onlyIfChanged = false} = {}) {
     if (!record.replaced) return false;
-    const currentNodes = collectSourceTextNodes(record.element, record.mixedContent, {
-      includeReplacementText: record.replaced
-    });
+    const siteChanged = !this.isCurrentPresentation(record.element);
+    if (onlyIfChanged && !siteChanged) return false;
     const presentedValues = record.presentedTextNodeValues ?? [record.presentedText ?? record.translatedText];
     const originalValues = record.originalTextNodeValues ?? [];
-    const siteChanged = currentNodes.length !== presentedValues.length ||
-      currentNodes.some((node, index) => (node.nodeValue ?? '') !== (presentedValues[index] ?? ''));
-    if (onlyIfChanged && !siteChanged) return false;
     this.unwrapReplacementText(record);
     const nodes = collectSourceTextNodes(record.element, record.mixedContent);
     const restoredValues = nodes.map((node, index) => {
@@ -2278,7 +2313,7 @@ export class TranslationRenderer {
       }
       return node.nodeValue ?? '';
     });
-    setSourceTextNodes(nodes, restoredValues);
+    this.setSourceTextNodes(nodes, restoredValues);
     record.sourceTextNodes = nodes;
     record.originalTextNodeValues = snapshotTextNodes(nodes);
     const {text} = collectSourceText(record.element, record.mixedContent);
@@ -2305,7 +2340,7 @@ export class TranslationRenderer {
       record.replacementNodeIndex = null;
       return false;
     }
-    setSourceTextNodes(nodes, presentedValues);
+    this.setSourceTextNodes(nodes, presentedValues);
     const shouldWrap = styled && this.presentation.displayStyle !== TRANSLATION_STYLES.NONE;
     if (shouldWrap) {
       for (const index of replacementNodeIndices) this.wrapReplacementText(record, nodes[index]);

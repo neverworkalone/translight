@@ -2278,6 +2278,11 @@ describe('TranslationRenderer', () => {
     expect(source.querySelector(`[${REPLACEMENT_TEXT_ATTRIBUTE}="true"]`)).not.toBeNull();
     expect(source.querySelector('a')?.textContent).not.toBe('');
 
+    const wrapper = source.querySelector(`[${REPLACEMENT_TEXT_ATTRIBUTE}="true"]`);
+    renderer.restoreChangedSources();
+    expect(source.textContent).toBe('오픈AI 방문');
+    expect(source.contains(wrapper)).toBe(true);
+
     source.querySelector('a').textContent = 'OpenAI team';
     renderer.restoreChangedSources();
     const changedBlock = collectTranslationBlocks(document.body).find((block) => block.element === source);
