@@ -34,6 +34,19 @@ content. After cleanup, `unchanged` must recover the initial static position
 and 7px gap with their original priorities. The `edited` case must retain
 the site's sticky position and 57px gap. Both must report `passed: true`.
 
+The `narrowGrid` frames show the long and short cases at 320px in the
+runner screenshot. Both use two 120px tracks and flex paragraphs. Check
+that every line stays readable above the following text. The fixture checks
+individual text ranges, hit testing, and the outer labels. Every step must
+report zero `boxOverlap`, `textOverlap`, and `lateWrites` after settling.
+
+The long case visits 840px, 320px, 270px and 320px again, switches through
+all display modes, reverses visual columns, and changes the text height.
+The short case also fits a label in the 60px before the next control and
+moves only the second label outside when its available space drops to 10px.
+Both cases check source positions and the gap after OFF before displaying
+static copies of the initial frames. The long case retains later site edits.
+
 ## Cleanup and limitations
 
 Stop the session and confirm that source content and host layout are restored.

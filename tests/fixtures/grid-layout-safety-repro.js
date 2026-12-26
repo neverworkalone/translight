@@ -231,7 +231,168 @@ async function runSuppressedExternalCase(sessionId) {
   };
 }
 
+const originals = ['First item', 'Second item'];
+const longLabels = ['여기에 첫 번째 항목의 아주 긴 번역이 표시됩니다.', '두 번째 항목입니다.'];
+const shortLabels = ['라이브', '둘째'];
+
+function intersection(a, b) {
+  if (!a || !b || !overlaps(a, b)) return [0, 0];
+  return [
+    Math.min(a.right, b.right) - Math.max(a.left, b.left),
+    Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)
+  ];
+}
+
+async function runNarrowGrid(labels) {
+  const frame = document.createElement('iframe');
+  frame.style.cssText = 'border:0;width:320px;height:204px;vertical-align:top';
+  report.before(frame);
+  const doc = frame.contentDocument;
+  doc.head.innerHTML = `<style>
+    body { font: 16px/24px Arial, sans-serif; }
+    main { display: grid; width: 240px; grid-template-columns: 120px 120px; }
+    p { display: flex; margin: 0; }
+    @media (min-width: 800px) { main { width: 800px; grid-template-columns: 400px 400px; } }
+    @media (max-width: 280px) { main { grid-template-columns: 240px; } }
+  </style>`;
+  doc.body.innerHTML = `<div>Before</div>
+    <main style="margin-bottom:7px !important"><p>First item</p><p>Second item</p></main>
+    <div>Following content</div>`;
+  const grid = doc.querySelector('main');
+  const sources = [...grid.children];
+  const following = doc.body.lastElementChild;
+  const initial = [...sources, following].map(rect);
+  const renderer = new TranslationRenderer({document: doc, sessionId: 'narrow-grid'});
+  const nodes = sources.map((element, i) => renderer.insert({
+    element, sourceId: `narrow-${i}`, translatedText: labels[i]
+  }));
+  const steps = [];
+  const {ORIGINAL_TRANSLATION, TRANSLATION_ORIGINAL, TRANSLATION_ONLY} = TRANSLATION_MODES;
+  const tick = () => new Promise((resolve) => requestAnimationFrame(resolve));
+  async function check(name, mode = ORIGINAL_TRANSLATION) {
+    // Let ResizeObserver settle without explicitly calling syncLayouts.
+    await tick();
+    await tick();
+    let lateWrites = 0;
+    const observer = new MutationObserver((records) => { lateWrites += records.length; });
+    observer.observe(doc.body, {subtree: true, childList: true, attributeFilter: ['style']});
+    await tick();
+    observer.disconnect();
+    const viewport = doc.defaultView.innerWidth;
+    const multi = viewport <= 280;
+    const only = mode === TRANSLATION_ONLY;
+    const bounds = grid.getBoundingClientRect();
+    const host = doc.body.getBoundingClientRect();
+    const cells = sources.map((element) => element.getBoundingClientRect());
+    const boxes = nodes.map((node) => node.getBoundingClientRect());
+    const spans = nodes.map((node) => node.firstElementChild.getBoundingClientRect());
+    const bottom = following.getBoundingClientRect().top;
+    const external = nodes.map((_, i) => multi || (name === 'edge' && i === 1));
+    const gap = (external.includes(true) ? boxes[external.indexOf(true)].top : bottom) - bounds.bottom;
+    const boxOverlap = intersection(...boxes);
+    const textOverlap = intersection(...spans);
+    const lineCounts = [];
+    function visibleText(element, text, left, right, top, end) {
+      const range = doc.createRange();
+      range.selectNodeContents(element);
+      const lines = [...range.getClientRects()].filter((line) => line.width > 0);
+      lineCounts.push(lines.length);
+      return element.textContent === text && lines.length > 0 && lines.every((line) => {
+        const hit = doc.elementFromPoint(line.x + line.width / 2, line.y + line.height / 2);
+        return line.left >= left - 0.5 && line.right <= right + 0.5 &&
+          line.top >= top - 0.5 && line.bottom <= end + 0.5 &&
+          (element.nodeType === Node.TEXT_NODE ? element.parentNode === hit : element.contains(hit));
+      });
+    }
+    const safe = sources.every((source, i) => {
+      const cell = cells[i];
+      const box = boxes[i];
+      const mainText = source.firstChild;
+      const expected = mode === ORIGINAL_TRANSLATION ? originals[i] : labels[i];
+      const column = name === 'reversed' ? 1 - i : i;
+      const right = Math.min(bounds.right, cells[1 - i].left > cell.left ? cells[1 - i].left : Infinity);
+      const track = ['compact', 'edge'].includes(name) ? 60 : bounds.width / 2;
+      if (grid.children[i] !== source || cell.x !== bounds.left + (multi ? 0 : column * track) ||
+          !visibleText(mainText, expected, cell.left, cell.right, cell.top, cell.bottom)) return false;
+      if (only) return !nodes[i].isConnected;
+      const outside = external[i];
+      const caption = mode === TRANSLATION_ORIGINAL ? originals[i] : labels[i];
+      return nodes[i].parentNode === (outside ? grid.parentNode : source) &&
+        box.top >= (outside ? bounds.bottom : cell.bottom) && box.bottom <= bottom &&
+        box.left >= (outside ? host.left : cell.left) && box.right <= (outside ? host.right : right) &&
+        visibleText(nodes[i].firstElementChild, caption, box.left, box.right, box.top, box.bottom);
+    });
+    const tallest = Math.max(...boxes.map((box, i) => external[i] ? 0 : box.height));
+    const reserved = gap === 7 + Math.ceil(tallest);
+    const wraps = labels === longLabels && viewport < 800;
+    const passed = safe && reserved && !lateWrites && !boxOverlap[0] && !textOverlap[0] &&
+      (mode !== ORIGINAL_TRANSLATION || multi || (wraps ? lineCounts[1] > 1 : lineCounts[1] === 1)) &&
+      (name !== 'label-height' || gap > steps.at(-1).gap) &&
+      (name !== 'compact' || (cells[0].width === 50 && boxes[0].width > 50));
+    steps.push({name, viewport, mode, boxOverlap, textOverlap, gap, lineCounts, lateWrites,
+      placements: nodes.map((_, i) => placementOf(renderer, `narrow-${i}`)), passed});
+  }
+  await check('initial');
+  // Keep a static copy of the measured state in the runner's screenshot.
+  const preview = doc.documentElement.outerHTML;
+  if (labels === longLabels) {
+    for (const width of [840, 320, 270, 320]) {
+      frame.style.width = `${width}px`;
+      await check('resize');
+    }
+    for (const translationMode of [TRANSLATION_ORIGINAL, TRANSLATION_ONLY, ORIGINAL_TRANSLATION]) {
+      renderer.updatePresentation({translationMode});
+      await check('switch', translationMode);
+    }
+    // Explicit visual order differs from DOM order. Both boxes extend
+    // beyond their tracks, so a percentage of the source alone is unsafe.
+    sources[0].style.gridColumn = '2';
+    sources[1].style.gridColumn = '1';
+    for (const source of sources) {
+      source.style.gridRow = '1';
+      source.style.width = '150px';
+    }
+    await check('reversed');
+    for (const source of sources) {
+      source.style.gridColumn = '';
+      source.style.gridRow = '';
+      source.style.width = '';
+    }
+    await check('reset');
+    nodes[0].firstElementChild.style.setProperty('line-height', '32px', 'important');
+    await check('label-height');
+    sources[0].style.position = 'sticky';
+    grid.style.marginBottom = '107px';
+  } else {
+    // Compact controls can use the gap between a 50px source and the
+    // following item in a 60px track without splitting a short label.
+    grid.style.gridTemplateColumns = '60px 180px';
+    sources[0].style.marginRight = '10px';
+    sources[0].style.fontSize = '19.8px';
+    renderer.insert({element: sources[0], sourceId: 'narrow-0', translatedText: labels[0]});
+    await check('compact');
+    // At the container edge only 10px remain for the second label.
+    grid.style.width = '70px';
+    await check('edge');
+    grid.style.width = '';
+    grid.style.gridTemplateColumns = '';
+    sources[0].style.marginRight = '';
+    sources[0].style.fontSize = '';
+  }
+  renderer.removeAll();
+  const edited = labels === longLabels;
+  const restored = !doc.querySelector('translight-translation') &&
+    sources.every((source, i) => grid.children[i] === source && source.textContent === originals[i] &&
+      sameRect(rect(source), initial[i])) &&
+    sources[0].style.position === (edited ? 'sticky' : '') &&
+    grid.style.getPropertyPriority('margin-bottom') === (edited ? '' : 'important') &&
+    sameRect(rect(following), {...initial[2], y: initial[2].y + (edited ? 100 : 0)});
+  frame.srcdoc = preview;
+  return {steps, restored, passed: restored && steps.every((step) => step.passed)};
+}
+
 async function run() {
+  const narrowGrid = {long: await runNarrowGrid(longLabels), short: await runNarrowGrid(shortLabels)};
   const multiRenderer = new TranslationRenderer({document, sessionId: 'grid-safety-multi'});
   const multiSource = document.querySelector('#multi-row-source');
   const multiTranslation = multiRenderer.insert({
@@ -306,6 +467,7 @@ async function run() {
   const multiTranslationRect = rect(multiTranslation);
   const result = {
     fixture: 'grid-layout-safety-repro',
+    narrowGrid,
     gridCleanup: {unchanged: runGridCleanupCase(false), edited: runGridCleanupCase(true)},
     twoRowGrid: {
       placement: placementOf(multiRenderer, 'multi-row-source'),
@@ -364,7 +526,8 @@ async function run() {
     suppressedExternal
   };
 
-  const passed = result.gridCleanup.unchanged.passed && result.gridCleanup.edited.passed &&
+  const passed = narrowGrid.long.passed && narrowGrid.short.passed &&
+    result.gridCleanup.unchanged.passed && result.gridCleanup.edited.passed &&
     result.twoRowGrid.placement === 'grid-layout-external' &&
     result.twoRowGrid.translationPosition !== 'absolute' &&
     result.twoRowGrid.noOverlap && result.twoRowGrid.outsideGrid &&

@@ -1739,6 +1739,152 @@ describe('TranslationRenderer', () => {
     expect(large.whitespaceScans).toBeLessThanOrEqual(32);
   });
 
+  it('fits grid labels between visual neighbors and the grid edge, falling back when no glyph fits', () => {
+    document.body.innerHTML = `
+      <div style="display:grid;width:240px;grid-template-columns:120px 120px">
+        <p style="display:flex;margin:0;grid-column:2;font-size:16px">First item</p>
+        <p style="display:flex;margin:0;grid-column:1;font-size:16px">Second item</p>
+      </div>
+    `;
+    const grid = document.body.firstElementChild;
+    const [first, second] = grid.children;
+    const renderer = new TranslationRenderer({document, sessionId: 'narrow-grid'});
+    let left = 120;
+    grid.getBoundingClientRect = () => new DOMRect(0, 0, 240, 24);
+    first.getBoundingClientRect = () => new DOMRect(left, 0, 150, 24);
+    second.getBoundingClientRect = () => new DOMRect(0, 0, 150, 24);
+    const a = renderer.insert({
+      element: first, sourceId: 'first', translatedText: '여기에 첫 번째 항목의 아주 긴 번역이 표시됩니다.'
+    });
+    const b = renderer.insert({element: second, sourceId: 'second', translatedText: '두 번째 항목입니다.'});
+    expect(a.parentNode).toBe(first);
+    expect(b.parentNode).toBe(second);
+    expect(a.style.maxWidth).toBe('120px');
+    expect(b.style.maxWidth).toBe('120px');
+    expect(a.style.whiteSpace).not.toBe('nowrap');
+    left = 235;
+    renderer.syncLayouts();
+    expect(a.parentNode).toBe(grid.parentNode);
+    expect(b.parentNode).toBe(second);
+    expect(b.style.maxWidth).toBe('235px');
+    left = 120;
+    renderer.syncLayouts();
+    expect(a.parentNode).toBe(first);
+    expect(a.style.maxWidth).toBe('120px');
+    renderer.removeAll();
+    expect([...grid.children]).toEqual([first, second]);
+    expect(grid.textContent.trim().split(/\s+/)).toEqual(['First', 'item', 'Second', 'item']);
+  });
+
+  it.each([24, 48])('bounds single-row grid work for %i items through resize and row changes', (count) => {
+    const grid = document.createElement('div');
+    grid.style.cssText = `display:grid;grid-template-columns:repeat(${count},1fr);margin-bottom:7px`;
+    grid.innerHTML = '<p style="display:flex;margin:0">First item</p>'.repeat(count);
+    document.body.replaceChildren(grid);
+    const sources = [...grid.children];
+    const indices = new Map(sources.map((element, index) => [element, index]));
+    let visits = 0;
+    const children = grid.children;
+    const iterate = children[Symbol.iterator].bind(children);
+    Object.defineProperty(children, Symbol.iterator, {
+      configurable: true,
+      value: function* () {
+        for (const child of iterate()) {
+          visits += 1;
+          yield child;
+        }
+      }
+    });
+
+    let width = 120;
+    let columns = count;
+    const rowHeight = 20;
+    const bounds = (element) => {
+      if (element === grid) return new DOMRect(0, 0, width * columns, rowHeight * count / columns);
+      const label = element.localName === 'translight-translation';
+      const index = indices.get(label ? element.parentNode : element) ?? 0;
+      const left = (index % columns) * width;
+      const top = Math.floor(index / columns) * rowHeight;
+      if (!label) return new DOMRect(left, top, width, rowHeight);
+      // Descending heights expose repeated maximum scans on release. The
+      // fraction distinguishes these comparisons from other Math.max calls.
+      const height = width === 120 ? 72.125 - index : 24.125;
+      return new DOMRect(left, top + rowHeight, Math.min(width, 300), height);
+    };
+    const geometry = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function () {
+      return bounds(this);
+    });
+    const borders = vi.spyOn(Element.prototype, 'clientLeft', 'get');
+    const styles = vi.spyOn(window, 'getComputedStyle');
+    const max = vi.spyOn(Math, 'max');
+    let resize;
+    const targets = new Set();
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback) { resize = callback; }
+      observe(element) { targets.add(element); }
+      unobserve(element) { targets.delete(element); }
+      disconnect() { targets.clear(); }
+    });
+    vi.useFakeTimers();
+    const renderer = new TranslationRenderer({document, sessionId: 'grid-resize'});
+    const changes = new MutationObserver(() => {});
+    changes.observe(grid, {subtree: true, childList: true, attributeFilter: ['style']});
+    const checkBatch = (margin, unchanged = false) => {
+      const edits = changes.takeRecords();
+      const writes = edits.filter(({target}) => target === grid).length;
+      const heightVisits = max.mock.calls.filter(([, height]) => height % 1 === 0.125).length;
+      expect(grid.style.marginBottom).toBe(`${margin}px`);
+      expect(visits).toBeLessThanOrEqual(count);
+      expect(geometry.mock.calls.length + borders.mock.calls.length).toBeLessThanOrEqual(4 * count);
+      expect(styles.mock.calls.length).toBeLessThanOrEqual(16 * count);
+      expect(heightVisits).toBeLessThanOrEqual(count);
+      expect(writes).toBeLessThanOrEqual(1);
+      if (unchanged) expect(edits).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+      visits = 0;
+      geometry.mockClear();
+      borders.mockClear();
+      styles.mockClear();
+      max.mockClear();
+    };
+    const emit = (margin, unchanged = false) => {
+      changes.takeRecords(); // Discard the site's own grid style changes.
+      resize([...targets].map((target) => ({target, contentRect: bounds(target)})));
+      checkBatch(margin, unchanged);
+    };
+    try {
+      sources.forEach((element, index) => renderer.insert({
+        element, sourceId: `item-${index}`, translatedText: '여기에 첫 번째 항목의 아주 긴 번역이 표시됩니다.'
+      }));
+      // Reserve the tallest label, rounded up, on top of the site's 7px.
+      checkBatch(80);
+      width = 360;
+      emit(32);
+      width = 120;
+      emit(80);
+      for (let index = 0; index < 3; index += 1) emit(80, true);
+      columns = count / 2;
+      grid.style.gridTemplateColumns = `repeat(${columns},1fr)`;
+      emit(7);
+      columns = count;
+      grid.style.gridTemplateColumns = `repeat(${columns},1fr)`;
+      emit(80);
+      renderer.scheduleLayoutSync();
+      expect(vi.getTimerCount()).toBe(1);
+      renderer.removeAll();
+      checkBatch(7);
+      expect(targets.size).toBe(0);
+      expect(renderer.pendingGridExternalGroups.size).toBe(0);
+      expect(renderer.gridExternalSyncScheduled).toBe(false);
+    } finally {
+      changes.disconnect();
+      renderer.removeAll();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('flushes shared grid reservations once and skips unchanged margin writes', () => {
     document.body.innerHTML = `
       <div id="layout" style="display:grid;grid-template-columns:repeat(3,1fr);margin-bottom:7px !important">
