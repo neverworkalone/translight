@@ -9,12 +9,12 @@ import {
   SEGMENT_ID_ATTRIBUTE,
   SEGMENT_SELECTOR,
   hasVisibleBlockDescendant,
+  isEligibleSource,
   isExcluded,
   isHidden,
   isPsnProfilesPage,
   PSNPROFILES_OVERVIEW_LABEL_SELECTOR
 } from './block-collector.js';
-import {isTranslatableBlock} from './language.js';
 import {hashSourceText} from './translation-queue.js';
 
 export const TRANSLATION_TAG = 'translight-translation';
@@ -694,12 +694,13 @@ function restoreGridStyle(style, property, snapshot) {
   else style.removeProperty(property);
 }
 
-function placeGridLayoutTranslation(element, translation) {
+function placeGridLayoutTranslation(element, translation, renderer) {
   const view = element.ownerDocument?.defaultView;
   const sourcePosition = view?.getComputedStyle?.(element)?.position;
   const inlinePosition = !sourcePosition || sourcePosition === 'static'
     ? applyGridStyle(element.style, 'position', 'relative')
     : null;
+  if (inlinePosition) renderer.rememberGridWrite(element, 'position');
 
   // Keep the source as the host's direct grid item. The generated label is an
   // absolutely positioned child, so it can be painted below the source
@@ -1200,7 +1201,7 @@ function placeCollapsedReviewTranslationBeforeCard(card, element, translation) {
   insertBeforeIfNeeded(insertionReference.parentNode, translation, insertionReference);
 }
 
-function insertAtSafeLocation(element, translation, mixedContent = false, sourceTextNodes) {
+function insertAtSafeLocation(renderer, element, translation, mixedContent = false, sourceTextNodes) {
   const stableListItem = getStableListItem(element);
   if (stableListItem) {
     insertBeforeIfNeeded(stableListItem.parentNode, translation, stableListItem.nextSibling);
@@ -1227,7 +1228,7 @@ function insertAtSafeLocation(element, translation, mixedContent = false, source
 
   if (isGridLayoutSource(element)) {
     if (shouldAnchorGridLayoutSource(element)) {
-      return placeGridLayoutTranslation(element, translation);
+      return placeGridLayoutTranslation(element, translation, renderer);
     }
     return placeGridLayoutExternalTranslation(element, translation);
   }
@@ -1490,7 +1491,11 @@ function cleanupGridLayoutPlacement(record, reservationParents) {
   if (record.placement.kind === GRID_LAYOUT_ANCHORED_PLACEMENT) {
     const parent = syncGridLayoutReservation(record, {defer: Boolean(reservationParents)});
     if (parent) reservationParents?.add(parent);
-    restoreGridStyle(element.style, 'position', record.placement.inlinePosition);
+    const {inlinePosition} = record.placement;
+    if (inlinePosition && matchesGridStyle(element.style, 'position', inlinePosition)) {
+      restoreGridStyle(element.style, 'position', inlinePosition);
+      record.renderer.rememberGridWrite(element, 'position');
+    }
   }
   restoreGridLayoutFallbackDisplay(record);
 }
@@ -1503,12 +1508,16 @@ function preserveGridLayoutFallbackDisplay(record) {
   const display = getDisplay(element);
   if (!display || display === 'none') return;
   placement.fallbackDisplay = applyGridStyle(element.style, 'display', display);
+  record.renderer.rememberGridWrite(element, 'display');
 }
 
 function restoreGridLayoutFallbackDisplay(record) {
   const placement = record?.placement;
   if (!placement?.fallbackDisplay) return;
-  restoreGridStyle(record.element.style, 'display', placement.fallbackDisplay);
+  if (matchesGridStyle(record.element.style, 'display', placement.fallbackDisplay)) {
+    restoreGridStyle(record.element.style, 'display', placement.fallbackDisplay);
+    record.renderer.rememberGridWrite(record.element, 'display');
+  }
   placement.fallbackDisplay = null;
 }
 
@@ -2025,10 +2034,11 @@ export class TranslationRenderer {
     const fallbackMode = record.fallbackMode;
     cleanupGridLayoutPlacement(record);
     record.placement = desiredKind === GRID_LAYOUT_ANCHORED_PLACEMENT
-      ? placeGridLayoutTranslation(record.element, record.translation)
+      ? placeGridLayoutTranslation(record.element, record.translation, this)
       : desiredKind === GRID_LAYOUT_EXTERNAL_PLACEMENT
         ? placeGridLayoutExternalTranslation(record.element, record.translation)
         : insertAtSafeLocation(
+          this,
           record.element,
           record.translation,
           record.mixedContent,
@@ -2207,6 +2217,65 @@ export class TranslationRenderer {
     return hashSourceText(sourceText) === sourceHash;
   }
 
+  // A short translation can leave the original in place, hidden by our
+  // stylesheet. Read the site's cascade synchronously, before the next paint.
+  withSiteVisibility(root, read, includeDescendants = false) {
+    if (this.presentation.translationMode !== TRANSLATION_MODES.TRANSLATION_ONLY ||
+        !this.records.size) return read();
+    const hidden = [];
+    const reveal = (element) => {
+      const record = this.recordsByElement.get(element);
+      if (record?.fallbackMode !== TRANSLATION_MODES.TRANSLATION_ONLY ||
+          element.getAttribute(HIDDEN_ATTRIBUTE) !== GENERATED_VALUE ||
+          element.getAttribute(SESSION_ATTRIBUTE) !== this.sessionId) return;
+      const display = record.placement?.fallbackDisplay;
+      const owned = display && matchesGridStyle(element.style, 'display', display);
+      hidden.push({record, display: owned ? display : null});
+      element.removeAttribute(HIDDEN_ATTRIBUTE);
+      if (owned) {
+        restoreGridStyle(element.style, 'display', display);
+        this.rememberGridWrite(element, 'display');
+      }
+    };
+    try {
+      reveal(root);
+      if (includeDescendants) {
+        for (const element of root.querySelectorAll(`[${HIDDEN_ATTRIBUTE}="true"]`)) reveal(element);
+      }
+      return read();
+    } finally {
+      for (const {record, display} of hidden) {
+        const {element} = record;
+        if (this.recordsByElement.get(element) !== record) continue;
+        if (display) {
+          element.style.setProperty('display', display.appliedValue, 'important');
+          this.rememberGridWrite(element, 'display');
+        }
+        element.setAttribute(HIDDEN_ATTRIBUTE, GENERATED_VALUE);
+      }
+    }
+  }
+
+  canApplyResult(block, targetLanguage) {
+    return this.withSiteVisibility(block.element, () =>
+      isEligibleSource(block.element, block.text, targetLanguage, block.mixedContent) &&
+      this.isSourceHashCurrent(block)
+    );
+  }
+
+  rememberGridWrite(element, property) {
+    this.gridWrites ??= new WeakMap();
+    const writes = this.gridWrites.get(element) ?? {};
+    writes[property] = element.style[property];
+    this.gridWrites.set(element, writes);
+  }
+
+  takeGridWrites() {
+    const writes = this.gridWrites;
+    this.gridWrites = null;
+    return writes;
+  }
+
   setSourceTextNode(node, value) {
     this.replacementWrites ??= new WeakMap();
     this.replacementWrites.set(node, {...this.replacementWrites.get(node), value});
@@ -2278,9 +2347,12 @@ export class TranslationRenderer {
     segment.remove();
   }
 
-  isCurrentPresentation(element) {
+  isCurrentPresentation(element, targetLanguage) {
     const record = this.recordsByElement.get(element);
     if (!record?.replaced) return false;
+    if (targetLanguage && !isEligibleSource(element, record.originalText, targetLanguage, record.mixedContent)) {
+      return false;
+    }
     const currentNodes = collectSourceTextNodes(record.element, record.mixedContent, {
       replacementWrappers: new Set(record.replacementWrappers)
     });
@@ -2590,7 +2662,7 @@ export class TranslationRenderer {
           candidate.matches?.(GENERATED_SELECTOR) || !candidate.isConnected) {
         return false;
       }
-      if (isExcluded(candidate) || isHidden(candidate)) return false;
+      if (!isEligibleSource(candidate, record.originalText, DEFAULT_SETTINGS.targetLanguage, record.mixedContent)) return false;
       if (!this.isSourceHashCurrent({
         element: candidate,
         sourceHash: record.sourceHash,
@@ -2631,14 +2703,16 @@ export class TranslationRenderer {
       record.translation = connectedTranslation;
       return 'connected';
     }
-    if (isExcluded(record.element) || isHidden(record.element)) return 'invalid';
+    return this.withSiteVisibility(record.element, () => this.checkMissingSource(record, targetLanguage));
+  }
 
+  checkMissingSource(record, targetLanguage) {
     const {nodes: sourceTextNodes, text: rawSourceText} = collectSourceText(
       record.element,
       record.mixedContent
     );
     const sourceText = normalizeSourceText(rawSourceText);
-    if (!sourceText || !isTranslatableBlock(record.element, sourceText, targetLanguage)) return 'invalid';
+    if (!isEligibleSource(record.element, sourceText, targetLanguage, record.mixedContent)) return 'invalid';
     if (record.sourceHash) {
       if (hashSourceText(sourceText) !== record.sourceHash) return 'changed';
     } else if (normalizeSourceText(record.originalText) !== sourceText) {
@@ -2723,7 +2797,7 @@ export class TranslationRenderer {
         existing.tableLinked = nextTableGroup ? tableLinked : null;
         existing.placement = nextTableGroup
           ? {kind: TABLE_LINKED_PLACEMENT, group: nextTableGroup}
-          : insertAtSafeLocation(element, existing.translation, nextMixedContent);
+          : insertAtSafeLocation(this, element, existing.translation, nextMixedContent);
         if (nextTableGroup) nextTableGroup.records.set(sourceId, existing);
       } else {
         existing.tableLinked = nextTableGroup ? tableLinked : null;
@@ -2787,7 +2861,7 @@ export class TranslationRenderer {
     };
     record.placement = tableLinkedGroup
       ? {kind: TABLE_LINKED_PLACEMENT, group: tableLinkedGroup}
-      : insertAtSafeLocation(element, translation, mixedContent, sourceTextNodes);
+      : insertAtSafeLocation(this, element, translation, mixedContent, sourceTextNodes);
 
     element.setAttribute(SOURCE_ATTRIBUTE, sourceId);
     if (sourceHash) element.setAttribute(SOURCE_HASH_ATTRIBUTE, sourceHash);

@@ -15,6 +15,8 @@ const MAX_ROUTE_VISIBILITY_CANDIDATES = 128;
 const BLOCK_SELECTOR = 'p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,div,section,td,th';
 const CANDIDATE_SELECTOR = `${BLOCK_SELECTOR},${SEGMENT_SELECTOR}`;
 const GENERATED_NODE_SELECTOR = '[data-translight-generated="true"]';
+// Keep inline changes in sync with isHidden and its clipped, tiny box check.
+const VISIBILITY_DECLARATIONS = /(?:^|;)\s*(display|visibility|opacity|position|width|height|overflow(?:-x|-y)?|clip(?:-path)?|all)\s*:\s*([^;]*)/gi;
 const ROUTE_SETTLE_DELAYS = Object.freeze([100, 500]);
 let sessionSequence = 0;
 
@@ -27,6 +29,30 @@ function errorPayload(error) {
 
 function getView(document) {
   return document?.defaultView ?? globalThis.window;
+}
+
+function visibilityDeclarations(value, style, writes) {
+  let result = '';
+  for (const [, name, property] of (value ?? '').matchAll(VISIBILITY_DECLARATIONS)) {
+    const key = name.toLowerCase();
+    if (writes && Object.hasOwn(writes, key) && style[key] === writes[key]) continue;
+    result += `${key}:${property.trim()};`;
+  }
+  return result;
+}
+
+function affectsSource(record, gridWrites) {
+  if (record.type !== 'attributes') return true;
+  const {target, attributeName, oldValue} = record;
+  if (target.closest(GENERATED_NODE_SELECTOR)) return false;
+  const current = target.getAttribute(attributeName);
+  // Chrome can report a null oldValue when removing an inline style set
+  // through CSSOM before observation. The source may just have been revealed.
+  if (attributeName === 'style' && oldValue === null && !current) return true;
+  if (oldValue === current) return false;
+  if (attributeName !== 'style') return true;
+  const writes = gridWrites?.get(target);
+  return visibilityDeclarations(oldValue, target.style, writes) !== visibilityDeclarations(current, target.style, writes);
 }
 
 function getClosestBlock(node) {
@@ -139,11 +165,12 @@ export class PageSession {
   }
 
   collectBlocks(root = this.document.body, options = {}) {
-    const blocks = collectTranslationBlocks(root, {
+    const collect = () => collectTranslationBlocks(root, {
       ...options,
       isActiveSource: options.isActiveSource ?? ((element) => this.renderer?.hasRecord?.(element) ?? false),
-      isCurrentPresentation: (element) => this.renderer?.isCurrentPresentation(element)
+      isCurrentPresentation: (element) => this.renderer?.isCurrentPresentation(element, this.settings.targetLanguage)
     });
+    const blocks = this.renderer ? this.renderer.withSiteVisibility(root, collect, true) : collect();
     for (const block of blocks) {
       if (block.element?.matches?.(SEGMENT_SELECTOR)) this.segmentWrappers.add(block.element);
     }
@@ -343,7 +370,7 @@ export class PageSession {
         if (!this.isCurrent() || this.routeDecisionPending ||
             block?.routeGeneration !== this.routeGeneration ||
             !block?.element?.isConnected ||
-            !this.renderer?.isSourceHashCurrent?.(block)) return;
+            !this.renderer?.canApplyResult(block, this.settings.targetLanguage)) return;
         const translation = this.renderer?.insert({...block, translatedText});
         if (translation) {
           // Generated translations are block-level content in the default
@@ -457,13 +484,18 @@ export class PageSession {
     const MutationObserverClass = view?.MutationObserver ?? globalThis.MutationObserver;
     const observationRoot = this.document.documentElement ?? this.document;
     if (typeof MutationObserverClass === 'function' && observationRoot) {
-      this.observer = new MutationObserverClass((records) => this.handleMutations(records));
+      this.observer = new MutationObserverClass((records) => {
+        const gridWrites = this.renderer?.takeGridWrites();
+        const relevant = records.filter((record) => affectsSource(record, gridWrites));
+        if (relevant.length) this.handleMutations(relevant);
+      });
       this.observer.observe(observationRoot, {
         childList: true,
         characterData: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['hidden', 'aria-hidden', 'lang']
+        attributeOldValue: true,
+        attributeFilter: ['hidden', 'aria-hidden', 'lang', 'translate', 'contenteditable', 'class', 'style']
       });
     }
 
@@ -612,7 +644,6 @@ export class PageSession {
       this.pendingMutationRoots.add(root);
     };
     let hasRelevantMutation = false;
-    let needsFullRecovery = false;
     let needsRecordCleanup = false;
     const targetedRecoveryElements = new Set();
     const targetedSourceRecords = new Set();
@@ -623,13 +654,6 @@ export class PageSession {
     const addTargetedSourceRestore = (element) => {
       const record = this.renderer?.getRecordForElement?.(element);
       if (record?.replaced) targetedSourceRecords.add(record);
-    };
-    const addTargetedRecoveriesIn = (root) => {
-      if (!root?.matches || !root?.querySelectorAll) return;
-      if (root.matches(CANDIDATE_SELECTOR)) addTargetedRecovery(root);
-      for (const candidate of root.querySelectorAll(CANDIDATE_SELECTOR)) {
-        addTargetedRecovery(candidate);
-      }
     };
     const addRemovedTranslationRecovery = (node) => {
       if (node?.nodeType !== 1) return;
@@ -688,22 +712,22 @@ export class PageSession {
         addTargetedSourceRestore(block);
         continue;
       }
+      // Attribute changes can exclude or reveal a whole subtree, including
+      // non-block ancestors such as main and article. Recollect that scope
+      // directly, without scheduling recovery for every live translation.
       hasRelevantMutation = true;
-      const changedBlock = getClosestBlock(record.target);
-      addMutationRoot(changedBlock);
-      if (record.attributeName === 'lang') {
-        needsFullRecovery = true;
-      } else if (record.attributeName === 'hidden' || record.attributeName === 'aria-hidden') {
-        addTargetedRecoveriesIn(record.target);
-      } else {
-        addTargetedRecovery(changedBlock);
-      }
+      const block = getClosestBlock(record.target);
+      // An inline exclusion can retire the entire block. Use that same
+      // containing block on release even after its record is gone.
+      const containsBlocks = block && block !== record.target && !this.renderer?.hasRecord(block) &&
+        record.target.querySelector(CANDIDATE_SELECTOR);
+      addMutationRoot(containsBlocks ? record.target : block ?? record.target);
+      addTargetedSourceRestore(block);
     }
     if (hasRelevantMutation) this.queue?.invalidateLayout?.();
     if (needsRecordCleanup) this.pendingMutationNeedsCleanup = true;
     for (const record of targetedSourceRecords) this.pendingMutationSourceRecords.add(record);
-    if (needsFullRecovery) this.scheduleTranslationRecovery();
-    else if (targetedRecoveryElements.size) this.scheduleTranslationRecovery(targetedRecoveryElements);
+    if (targetedRecoveryElements.size) this.scheduleTranslationRecovery(targetedRecoveryElements);
     // Generated-only records cannot disconnect a source or require a new
     // collection. Return before touching an already-debounced host mutation.
     if (!hasRelevantMutation) return;

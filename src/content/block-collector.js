@@ -99,10 +99,7 @@ function isVisuallyHiddenStyle(style) {
 
 export function isHidden(element, {includeAncestors = true} = {}) {
   if (!isElement(element)) return true;
-  if (element.hidden || element.getAttribute('aria-hidden') === 'true') return true;
-
   const view = element.ownerDocument?.defaultView;
-  if (!view?.getComputedStyle) return false;
 
   const cache = includeAncestors ? activeVisibilityCache : null;
   const cached = cache?.get(element);
@@ -118,6 +115,11 @@ export function isHidden(element, {includeAncestors = true} = {}) {
       break;
     }
     visited.push(current);
+    if (current.hidden || current.getAttribute('aria-hidden') === 'true') {
+      hidden = true;
+      break;
+    }
+    if (!view?.getComputedStyle) break;
     const style = view.getComputedStyle(current);
     if (
       style.display === 'none' ||
@@ -213,6 +215,14 @@ function isNavigationLike(element, text, {directContentOnly = false} = {}) {
     .map((link) => normalizeSourceText(textFromNode(link, link)))
     .join('');
   return linkText.length / text.length >= LINK_RATIO_LIMIT;
+}
+
+// A queued result may outlive the collection that admitted it. Recheck the
+// current DOM and the original English text without splitting or marking it.
+export function isEligibleSource(element, text, targetLanguage, mixedContent = false) {
+  return !isGenerated(element) && !isExcluded(element) && !isHidden(element) &&
+    isTranslatableBlock(element, text, targetLanguage) &&
+    !isNavigationLike(element, text, {directContentOnly: mixedContent});
 }
 
 function isBreak(node) {
@@ -887,7 +897,7 @@ export function collectTranslationBlocks(
 
   const processCandidate = (element, {allowSegmentation = splitSegments} = {}) => {
     if (!isElement(element)) return;
-    if (isGenerated(element) || isExcluded(element)) return;
+    if (isGenerated(element)) return;
     const markedSourceId = element.getAttribute(SOURCE_ID_ATTRIBUTE);
     const isExistingSource = Boolean(markedSourceId) &&
       (typeof isActiveSource !== 'function' || isActiveSource(element));
@@ -895,8 +905,17 @@ export function collectTranslationBlocks(
     const excludeExisting = () => {
       if (isExistingSource) onExcluded?.(element);
     };
-    if (isHidden(element) && !isExistingSource) {
-      onHidden?.(element);
+    const excluded = isExcluded(element);
+    if (excluded || isHidden(element)) {
+      excludeExisting();
+      if (!excluded) onHidden?.(element);
+      // Linked table entries are independent sources but not candidates
+      // themselves. An excluded cell will never reach the item loop below.
+      if (onExcluded && element.matches('td,th')) {
+        for (const item of Array.from(element.children)) {
+          if (item.hasAttribute(SOURCE_ID_ATTRIBUTE)) onExcluded(item);
+        }
+      }
       return;
     }
 
@@ -927,9 +946,9 @@ export function collectTranslationBlocks(
         const excludeExistingItem = () => {
           if (itemIsExistingSource) onExcluded?.(item);
         };
-        if (isHidden(item) && !itemIsExistingSource) {
-          canSplit = false;
-          break;
+        if (isExcluded(item) || isHidden(item)) {
+          excludeExistingItem();
+          continue;
         }
 
         const itemText = normalizeSourceText(textFromNode(item, item));
@@ -938,7 +957,8 @@ export function collectTranslationBlocks(
             !isTranslatableBlock(item, itemText, targetLanguage)) {
           excludeExistingItem();
           canSplit = false;
-          break;
+          // A language change on the cell can invalidate later live items too.
+          continue;
         }
 
         const itemSourceHash = hashSourceText(itemText);

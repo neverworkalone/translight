@@ -1104,6 +1104,365 @@ describe('PageSession', () => {
     document.documentElement.removeAttribute('lang');
   });
 
+  it('drops all three late results while excluded and shows each latest source once on release', async () => {
+    const texts = ['First story.', 'Second story.', 'Third story.'];
+    document.body.innerHTML = '<main lang="en">' + texts.map((text) => `<p>${text}</p>`).join('') + '</main>';
+    const sources = [...document.querySelectorAll('p')];
+    const late = Promise.withResolvers();
+    const translate = vi.fn(async (text) => {
+      await late.promise;
+      return `번역 ${text}`;
+    });
+    const session = new PageSession({
+      generation: 74, document, observe: true, settings: {translatePageTitle: false},
+      provider: makeProvider({translate})
+    });
+    vi.useFakeTimers();
+    try {
+      const run = session.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(translate).toHaveBeenCalledTimes(3);
+      const insert = vi.spyOn(session.renderer, 'insert');
+      sources[0].hidden = true;
+      sources[1].setAttribute('translate', 'no');
+      sources[2].setAttribute('contenteditable', 'true');
+      await vi.advanceTimersByTimeAsync(150);
+      late.resolve();
+      await run;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(insert).not.toHaveBeenCalled();
+      expect(document.querySelector('translight-translation')).toBeNull();
+
+      sources[1].textContent = 'Latest story.';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(translate).toHaveBeenCalledTimes(3);
+      sources[0].hidden = false;
+      sources[1].removeAttribute('translate');
+      sources[2].removeAttribute('contenteditable');
+      await vi.advanceTimersByTimeAsync(500);
+      expect([...document.querySelectorAll('translight-translation')].map((node) => node.textContent))
+        .toEqual(['번역 First story.', '번역 Latest story.', '번역 Third story.']);
+      expect(translate).toHaveBeenCalledTimes(4);
+      expect(insert).toHaveBeenCalledTimes(3);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      late.resolve();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks ancestor language at cache application before observer delivery', async () => {
+    document.body.innerHTML = '<main lang="en"><p>First story.</p></main>';
+    const main = document.querySelector('main');
+    const translate = vi.fn();
+    const translationCache = new Map([['default\u0000First story.', '첫 기사']]);
+    vi.spyOn(translationCache, 'get').mockImplementationOnce((key) => {
+      main.lang = 'ko';
+      return Map.prototype.get.call(translationCache, key);
+    });
+    const session = new PageSession({
+      generation: 74, document, translationCache, settings: {translatePageTitle: false},
+      provider: makeProvider({translate})
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      expect(session.translatedCount).toBe(0);
+      expect(main.textContent).toBe('First story.');
+      await vi.advanceTimersByTimeAsync(500);
+      main.lang = 'en';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(main.textContent).toBe('First story.첫 기사');
+      expect(session.translatedCount).toBe(1);
+      expect(translate).not.toHaveBeenCalled();
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(Object.values(TRANSLATION_MODES))('retires and restores live sources and short fallbacks in %s', async (translationMode) => {
+    const markup = '<p>First story.</p><p>Read <em>this English</em> story.</p>';
+    document.body.innerHTML = `<style>.closed { display: none; }</style><main lang="en">${markup}</main>`;
+    const main = document.querySelector('main');
+    const [source, fallback] = main.querySelectorAll('p');
+    const translate = vi.fn(async (text) => text === 'First story.' ? '첫 번째 기사입니다.' : '글');
+    const session = new PageSession({
+      generation: 74, document, settings: {translationMode, translatePageTitle: false},
+      provider: makeProvider({translate})
+    });
+    const check = () => {
+      const expected = {
+        'original-translation': ['First story.', '첫 번째 기사입니다.', 'Read this English story.', '글'],
+        'translation-original': ['첫 번째 기사입니다.', 'First story.', '글', 'Read this English story.'],
+        'translation-only': ['첫 번째 기사입니다.', 'Read this English story.', '글']
+      }[translationMode];
+      expect([...main.children].map((node) => node.textContent)).toEqual(expected);
+      expect(fallback.hasAttribute('data-translight-original-hidden')).toBe(translationMode === 'translation-only');
+      expect(vi.getTimerCount()).toBe(0);
+    };
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      await vi.advanceTimersByTimeAsync(500);
+      check();
+      source.style.display = 'none';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(source.textContent).toBe('First story.');
+      expect(session.renderer.hasRecord(source)).toBe(false);
+      expect(session.renderer.hasRecord(fallback)).toBe(true);
+      expect(main.textContent).not.toContain('첫 번째 기사입니다.');
+      source.removeAttribute('style');
+      await vi.advanceTimersByTimeAsync(500);
+      check();
+
+      for (const [attribute, value] of [
+        ['class', 'closed'], ['lang', 'ko'], ['translate', 'no'], ['contenteditable', 'true'], ['aria-hidden', 'true']
+      ]) {
+        main.setAttribute(attribute, value);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(main.innerHTML).toBe(markup);
+        if (attribute === 'lang') main.lang = 'en';
+        else main.removeAttribute(attribute);
+        await vi.advanceTimersByTimeAsync(500);
+        check();
+      }
+      fallback.className = 'closed';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(session.renderer.hasRecord(fallback)).toBe(false);
+      expect(main.textContent).not.toContain('글');
+      fallback.removeAttribute('class');
+      await vi.advanceTimersByTimeAsync(500);
+      check();
+      main.lang = 'en-US';
+      await vi.advanceTimersByTimeAsync(500);
+      check();
+      expect(translate).toHaveBeenCalledTimes(2);
+      main.hidden = true;
+      await vi.advanceTimersByTimeAsync(0);
+      session.stop();
+      expect(main.innerHTML).toBe(markup);
+      expect(vi.getTimerCount()).toBe(0);
+      main.hidden = false;
+      await session.start();
+      await vi.advanceTimersByTimeAsync(500);
+      check();
+      expect(translate).toHaveBeenCalledTimes(2);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([80, 160])('bounds visibility checks across %i styled sources', async (count) => {
+    document.body.innerHTML = '<main lang="en">' + Array.from({length: count}, (_, index) =>
+      `<p style="display: block;">English story ${index}.</p>`).join('') + '</main>';
+    const main = document.querySelector('main');
+    const sources = [...main.children];
+    const translate = vi.fn(async () => '기사');
+    const session = new PageSession({
+      generation: 74, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    vi.useFakeTimers();
+    const spies = [];
+    const track = (...args) => {
+      const spy = vi.spyOn(...args);
+      spies.push(spy);
+      return spy;
+    };
+    try {
+      await session.start();
+      await vi.advanceTimersByTimeAsync(500);
+      const collect = track(session, 'collectBlocks');
+      const insert = track(session.renderer, 'insert');
+      const recover = track(session.renderer, 'getRecoveryState');
+      const styles = track(window, 'getComputedStyle');
+      const children = track(Node.prototype, 'childNodes', 'get');
+      const queries = track(Element.prototype, 'querySelectorAll');
+      const timers = track(globalThis, 'setTimeout');
+      const attributes = track(Element.prototype, 'getAttribute');
+      for (const [index, source] of sources.entries()) {
+        source.style.color = 'red';
+        main.style.transform = `translateX(${index}px)`;
+        await Promise.resolve();
+      }
+      await vi.advanceTimersByTimeAsync(500);
+      const styleReads = attributes.mock.calls.filter(([name]) => name === 'style').length;
+      expect(styleReads).toBeGreaterThanOrEqual(2 * count);
+      expect(styleReads).toBeLessThanOrEqual(4 * count);
+      expect(collect).not.toHaveBeenCalled();
+      expect(queries).not.toHaveBeenCalled();
+      expect(children).not.toHaveBeenCalled();
+      expect(styles).not.toHaveBeenCalled();
+      expect(timers).not.toHaveBeenCalled();
+      expect(insert).not.toHaveBeenCalled();
+      expect(recover).not.toHaveBeenCalled();
+
+      // A real change must inspect only the affected source, even among many siblings.
+      const source = sources[0];
+      const previousTranslation = source.nextElementSibling;
+      source.style.display = 'none';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(session.renderer.records.size).toBe(count - 1);
+      source.style.display = 'block';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(session.renderer.records.size).toBe(count);
+      expect(collect.mock.calls.map(([root]) => root)).toEqual([source, source]);
+      expect(queries.mock.contexts.every((root) => root === source || root === previousTranslation)).toBe(true);
+      expect(queries.mock.calls.length).toBeLessThanOrEqual(10);
+      expect(children.mock.calls.length).toBeLessThanOrEqual(12);
+      expect(styles.mock.calls.length).toBeLessThanOrEqual(30);
+      expect(timers.mock.calls.length).toBeLessThanOrEqual(2);
+      expect(recover).not.toHaveBeenCalled();
+      expect(insert).toHaveBeenCalledTimes(1);
+      expect(translate).toHaveBeenCalledTimes(count);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores its own grid fallback display while detecting a site class that hides the same source', async () => {
+    document.body.innerHTML = `
+      <style>.card { display: flex; } .card.closed { display: none; }</style>
+      <main style="display:grid;grid-template-columns:1fr" lang="en">
+        <div class="card"><span>First</span><span>English</span><span>story</span></div>
+      </main>`;
+    const source = document.querySelector('.card');
+    const session = new PageSession({
+      generation: 74, document, settings: {translationMode: 'translation-only', translatePageTitle: false},
+      provider: makeProvider({translate: async () => '기사'})
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      const collect = vi.spyOn(session, 'collectBlocks');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(source.querySelector('translight-translation')?.textContent).toBe('기사');
+      expect(collect).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+      source.classList.add('closed');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(document.querySelector('translight-translation')).toBeNull();
+      expect(source.style.display).toBe('');
+      source.classList.remove('closed');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(source.querySelector('translight-translation')?.textContent).toBe('기사');
+      expect(collect).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks every live linked source when the containing cell language changes', async () => {
+    const markup = '<a>First story.</a> <a>Second story.</a>';
+    document.body.innerHTML = `<table><tbody><tr><td lang="en">${markup}</td></tr></tbody></table>`;
+    const cell = document.querySelector('td');
+    const session = new PageSession({
+      generation: 74, document, settings: {translatePageTitle: false}, provider: makeProvider()
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      expect(cell.querySelectorAll('translight-translation')).toHaveLength(2);
+      cell.lang = 'ko';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(cell.innerHTML).toBe(markup);
+      cell.lang = 'en';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(cell.querySelectorAll('translight-translation')).toHaveLength(2);
+      cell.hidden = true;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(cell.innerHTML).toBe(markup);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('recollects the containing paragraph when all its inline text becomes eligible again', async () => {
+    document.body.innerHTML = '<p><em>First story.</em></p>';
+    const inline = document.querySelector('em');
+    const session = new PageSession({
+      generation: 74, document, settings: {translatePageTitle: false}, provider: makeProvider()
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      inline.setAttribute('translate', 'no');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(document.querySelector('translight-translation')).toBeNull();
+      inline.textContent = 'Latest story.';
+      await vi.advanceTimersByTimeAsync(500);
+      inline.removeAttribute('translate');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(document.querySelector('translight-translation')?.textContent).toBe('ko:Latest story.');
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it('removes and restores visually hidden sources when inline clipping changes', async () => {
+    const hidden = 'position:absolute;width:1px;height:1px;overflow:hidden';
+    document.body.innerHTML = `<main lang="en"><p>First story.</p><p style="${hidden}">Second story.</p></main>`;
+    const [first, second] = document.querySelectorAll('p');
+    const translate = vi.fn(async (text) => text === 'First story.' ? '첫 기사' : '다음 기사');
+    const session = new PageSession({
+      generation: 74, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    const translations = () => [...document.querySelectorAll('translight-translation')].map((node) => node.textContent);
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      expect(translations()).toEqual(['첫 기사']);
+      const insert = vi.spyOn(session.renderer, 'insert');
+      first.style.cssText = hidden;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(translations()).toEqual([]);
+      first.removeAttribute('style');
+      second.style.overflow = 'visible';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(translations()).toEqual(['첫 기사', '다음 기사']);
+      expect(insert).toHaveBeenCalledTimes(2);
+      expect(translate).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([null, ''])('rediscovers an unreported old style when Chrome now returns %j', async (current) => {
+    document.body.innerHTML = '<p>First story.</p>';
+    const source = document.querySelector('p');
+    source.style.cssText = 'position:absolute;width:1px;height:1px;overflow:hidden';
+    const session = new PageSession({
+      generation: 74, document, settings: {translatePageTitle: false}, provider: makeProvider()
+    });
+    vi.useFakeTimers();
+    // Chrome delivered null for the old style set via CSSOM before observation.
+    const oldValue = vi.spyOn(MutationRecord.prototype, 'oldValue', 'get').mockReturnValue(null);
+    try {
+      await session.start();
+      expect(session.watchOnly).toBe(true);
+      if (current === null) source.removeAttribute('style');
+      else source.setAttribute('style', current);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(document.querySelector('translight-translation')?.textContent).toBe('ko:First story.');
+      expect(session.translatedCount).toBe(1);
+    } finally {
+      oldValue.mockRestore();
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('drops late results from the previous route and reuses the prepared provider', async () => {
     document.body.innerHTML = '<p id="old">Old route content.</p>';
     const resolvers = new Map();
