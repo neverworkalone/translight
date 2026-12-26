@@ -55,6 +55,10 @@ function affectsSource(record, gridWrites) {
   return visibilityDeclarations(oldValue, target.style, writes) !== visibilityDeclarations(current, target.style, writes);
 }
 
+function sourceKey(block) {
+  return block.segment ? block.sourceId : block.element;
+}
+
 function getClosestBlock(node) {
   if (!node) return null;
   if (node.nodeType === 1 && node.matches?.(CANDIDATE_SELECTOR)) return node;
@@ -125,7 +129,6 @@ export class PageSession {
     this.running = false;
     this.watchOnly = false;
     this.status = null;
-    this.segmentWrappers = new Set();
     this.runPromise = null;
     this.translatedCount = 0;
     this.failedCount = 0;
@@ -172,20 +175,10 @@ export class PageSession {
       onCurrentSource: (element) => this.renderer?.reconcileSourcePosition(element)
     });
     const blocks = this.renderer ? this.renderer.withSiteVisibility(root, collect, true) : collect();
-    for (const block of blocks) {
-      if (block.element?.matches?.(SEGMENT_SELECTOR)) this.segmentWrappers.add(block.element);
+    if (this.renderer) {
+      for (const block of blocks) this.renderer.markPendingSource(block);
     }
     return blocks;
-  }
-
-  cleanupSegmentWrappers() {
-    for (const segment of this.segmentWrappers) {
-      if (!segment?.matches?.(SEGMENT_SELECTOR) || !segment.parentNode) continue;
-      const parent = segment.parentNode;
-      while (segment.firstChild) parent.insertBefore(segment.firstChild, segment);
-      segment.remove();
-    }
-    this.segmentWrappers.clear();
   }
 
   start() {
@@ -218,7 +211,6 @@ export class PageSession {
     this.provider.cancel?.();
     this.providerReady = false;
     this.renderer?.removeAll();
-    this.cleanupSegmentWrappers();
     this.renderer = null;
     if (closeProvider) this.provider.close?.();
     this.restoreTitle();
@@ -289,11 +281,9 @@ export class PageSession {
       );
     } catch (error) {
       if (!this.isCurrent() || isTranslationCancelled(error)) {
-        this.cleanupSegmentWrappers();
         return;
       }
       this.renderer?.removeAll();
-      this.cleanupSegmentWrappers();
       this.renderer = null;
       this.disconnectObservers();
       this.running = false;
@@ -371,13 +361,12 @@ export class PageSession {
         if (!this.isCurrent() || this.routeDecisionPending ||
             block?.routeGeneration !== this.routeGeneration ||
             !block?.element?.isConnected ||
-            !this.renderer?.canApplyResult(block, this.settings.targetLanguage)) return;
-        const translation = this.renderer?.insert({...block, translatedText});
+            (!block.segment && !this.renderer?.canApplyResult(block, this.settings.targetLanguage))) return;
+        const translation = this.renderer?.insert({...block, translatedText, targetLanguage: this.settings.targetLanguage});
         if (translation) {
           // Generated translations are block-level content in the default
           // presentation and can move every pending source below them.
           this.queue?.invalidateLayout?.();
-          this.segmentWrappers.delete(block.element);
           this.translatedCount += 1;
         }
       },
@@ -612,8 +601,8 @@ export class PageSession {
         targetLanguage: this.settings.targetLanguage,
         onExcluded: (element) => this.renderer?.remove(element)
       })) {
-        if (seen.has(block.element)) continue;
-        seen.add(block.element);
+        if (seen.has(sourceKey(block))) continue;
+        seen.add(sourceKey(block));
         blocks.push(block);
       }
     }
@@ -787,8 +776,8 @@ export class PageSession {
           onExcluded: (element) => this.renderer?.remove(element)
         })) {
           if (!block.element?.isConnected) continue;
-          if (seen.has(block.element)) continue;
-          seen.add(block.element);
+          if (seen.has(sourceKey(block))) continue;
+          seen.add(sourceKey(block));
           blocks.push(block);
         }
       }
@@ -869,6 +858,9 @@ export class PageSession {
     this.queue = null;
     if (this.queue || this.providerReady) this.provider.cancel?.();
     this.restoreTitle();
+    // The new route must collect the site's actual text and boundaries,
+    // including any part whose old request was cancelled.
+    this.renderer?.removeSegments();
     this.renderer?.resetRecoveryAttempts?.();
     this.renderer?.pruneMissingTranslations?.();
     this.renderer?.pruneDisconnected?.();
@@ -929,8 +921,8 @@ export class PageSession {
         onExcluded: (element) => this.renderer?.remove(element),
         onHidden: (element) => this.rememberRouteVisibilityCandidate(element)
       })) {
-        if (seen.has(block.element)) continue;
-        seen.add(block.element);
+        if (seen.has(sourceKey(block))) continue;
+        seen.add(sourceKey(block));
         blocks.push(block);
       }
     }

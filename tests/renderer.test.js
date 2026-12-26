@@ -2934,8 +2934,11 @@ describe('TranslationRenderer', () => {
 
     const translations = [...guide.querySelectorAll('translight-translation')];
     expect(translations).toHaveLength(2);
-    expect(translations[0].previousElementSibling).toBe(blocks[0].element);
-    expect(translations[1].previousElementSibling).toBe(blocks[1].element);
+    for (const [index, translation] of translations.entries()) {
+      const source = translation.previousElementSibling;
+      expect(source.getAttribute(SOURCE_ATTRIBUTE)).toBe(blocks[index].sourceId);
+      expect(source.textContent).toBe(blocks[index].text);
+    }
     expect(guide.querySelectorAll(`[${SEGMENT_ATTRIBUTE}="true"]`)).toHaveLength(2);
 
     renderer.removeAll();

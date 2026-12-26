@@ -9,6 +9,7 @@ import {
   SEGMENT_ID_ATTRIBUTE,
   SEGMENT_SELECTOR,
   hasVisibleBlockDescendant,
+  isCurrentSegment,
   isEligibleSource,
   isExcluded,
   isHidden,
@@ -1956,6 +1957,8 @@ export class TranslationRenderer {
     this.document = document;
     this.sessionId = sessionId;
     this.records = new Map();
+    this.segments = new Map();
+    this.splitByNode = new WeakMap();
     this.recordsByElement = new WeakMap();
     this.replacementWrites = null;
     this.tableLinkedGroups = new WeakMap();
@@ -2029,6 +2032,7 @@ export class TranslationRenderer {
   reconcileSourcePosition(element) {
     const record = this.recordsByElement.get(element);
     if (!record) return;
+    record.pendingHash = null;
     if (hasMovedSource(record)) {
       // Leave detached labels to the bounded recovery path or a mode switch.
       if (record.translation.isConnected) {
@@ -2326,9 +2330,12 @@ export class TranslationRenderer {
 
   moveReplacementNode(node, parent, before = null) {
     this.replacementWrites ??= new WeakMap();
-    this.replacementWrites.set(node, {
-      ...this.replacementWrites.get(node), from: node.parentNode, to: parent
-    });
+    // Splitting, wrapping and highlighting may move the same Text several
+    // times before the observer runs. Consume each edge exactly once.
+    const writes = this.replacementWrites.get(node) ?? {};
+    if (node.parentNode) (writes.from ??= []).push(node.parentNode);
+    if (parent) (writes.to ??= []).push(parent);
+    this.replacementWrites.set(node, writes);
     if (parent) parent.insertBefore(node, before);
     else node.remove();
   }
@@ -2345,9 +2352,12 @@ export class TranslationRenderer {
         return value !== undefined && value === target.nodeValue;
       }
       if (type !== 'childList' || addedNodes.length + removedNodes.length !== 1) return false;
-      return addedNodes.length
-        ? writes.get(addedNodes[0])?.to === target
-        : writes.get(removedNodes[0])?.from === target;
+      const parents = addedNodes.length
+        ? writes.get(addedNodes[0])?.to
+        : writes.get(removedNodes[0])?.from;
+      if (parents?.[0] !== target) return false;
+      parents.shift();
+      return true;
     };
   }
 
@@ -2381,12 +2391,88 @@ export class TranslationRenderer {
     return wrapper;
   }
 
-  unwrapSegment(record) {
-    const segment = record?.element;
-    if (!segment?.matches?.(SEGMENT_SELECTOR) || !segment.parentNode) return;
-    const parent = segment.parentNode;
-    while (segment.firstChild) parent.insertBefore(segment.firstChild, segment);
-    segment.remove();
+  // Cut a Text only on the first accepted result that uses it. Retaining
+  // the first piece in the site's own node preserves references and lets
+  // edits to that node participate in the normal replacement safeguards.
+  acquirePart({node, split, index}, cuts) {
+    if (!split) {
+      // Recollection can adopt a piece that was edited between results.
+      const existing = this.splitByNode.get(node);
+      if (existing && !cuts.has(existing)) {
+        cuts.add(existing);
+        existing.users++;
+      }
+      return node;
+    }
+    cuts.add(split);
+    if (!split.nodes) {
+      const before = node.nextSibling;
+      split.users = 0;
+      split.nodes = split.parts.map(({text}, i) => i ? this.document.createTextNode(text) : node);
+      for (const part of split.nodes) this.splitByNode.set(part, split);
+      this.setSourceTextNode(node, split.parts[0].text);
+      for (let i = 1; i < split.nodes.length; i++) {
+        this.moveReplacementNode(split.nodes[i], node.parentNode, before);
+      }
+    }
+    split.users++;
+    return split.nodes[index];
+  }
+
+  removeSegments() {
+    for (const wrapper of this.segments.keys()) {
+      if (!this.remove(wrapper)) this.releaseSegment(wrapper);
+    }
+  }
+
+  releaseSegment(wrapper) {
+    const cuts = this.segments.get(wrapper);
+    if (!cuts) return;
+    this.segments.delete(wrapper);
+    const parent = wrapper.parentNode;
+    if (parent) {
+      while (wrapper.firstChild) this.moveReplacementNode(wrapper.firstChild, parent, wrapper);
+      this.moveReplacementNode(wrapper, null);
+    }
+
+    for (const split of cuts) {
+      if (--split.users) continue;
+      const {nodes, node} = split;
+      for (const part of nodes) this.splitByNode.delete(part);
+      split.nodes = null;
+      // A site can insert, remove or move a piece. Never normalize unrelated
+      // siblings or reconstruct an old snapshot over the site's current text.
+      if (!node.parentNode || !nodes.every((part, i) => !i || nodes[i - 1].nextSibling === part)) continue;
+      this.setSourceTextNode(node, nodes.map((part) => part.nodeValue).join(''));
+      for (let i = 1; i < nodes.length; i++) this.moveReplacementNode(nodes[i], null);
+    }
+  }
+
+  insertSegment(block) {
+    const {element, segment, sourceId, targetLanguage} = block;
+    if (this.records.has(sourceId) || !isCurrentSegment(block, targetLanguage)) return null;
+
+    const wrapper = this.document.createElement('span');
+    const cuts = new Set();
+    this.segments.set(wrapper, cuts);
+    let translation;
+    try {
+      wrapper.setAttribute(SEGMENT_ATTRIBUTE, GENERATED_VALUE);
+      wrapper.setAttribute(SEGMENT_ID_ATTRIBUTE, sourceId);
+      // PSNProfiles constrains every TOC span to a 14px trophy icon box.
+      if (element.closest('.tableofcontents li')) {
+        wrapper.style.setProperty('display', 'contents', 'important');
+      }
+      const nodes = segment.items.map((item) => this.acquirePart(item, cuts));
+      this.moveReplacementNode(wrapper, element, nodes[0]);
+      for (const node of nodes) this.moveReplacementNode(node, wrapper);
+      const source = {...block, element: wrapper, segment: null};
+      // Site CSS may hide the new span or change which descendants are visible.
+      if (this.canApplyResult(source, targetLanguage)) translation = this.insertSource(source);
+      return translation ?? null;
+    } finally {
+      if (!translation && !this.remove(wrapper)) this.releaseSegment(wrapper);
+    }
   }
 
   isCurrentPresentation(element, targetLanguage) {
@@ -2742,7 +2828,7 @@ export class TranslationRenderer {
     if (!record.element?.isConnected) return 'disconnected';
     // While a replacement is detached for a pending edit, retain the
     // original result in case the site reverts the edit.
-    if (record.translationSuppressed && record.element.hasAttribute(PENDING_SOURCE_HASH_ATTRIBUTE)) {
+    if (record.translationSuppressed && record.pendingHash) {
       return 'not-recoverable';
     }
     const connectedTranslation = this.getConnectedTranslation(record);
@@ -2811,13 +2897,23 @@ export class TranslationRenderer {
     return {restored, invalid};
   }
 
-  insert({element, sourceId, sourceHash, translatedText, text, mixedContent = false, tableLinked = null}) {
+  markPendingSource({element, sourceHash}) {
+    const record = this.recordsByElement.get(element);
+    if (record) record.pendingHash = sourceHash;
+  }
+
+  insert(block) {
+    return block.segment ? this.insertSegment(block) : this.insertSource(block);
+  }
+
+  insertSource({element, sourceId, sourceHash, translatedText, text, mixedContent = false, tableLinked = null}) {
     if (!element?.parentNode || !sourceId) return null;
     const existing = this.recordsByElement.get(element);
-    const pendingHash = element.getAttribute(PENDING_SOURCE_HASH_ATTRIBUTE);
+    const pendingHash = existing?.pendingHash;
     if (pendingHash && sourceHash !== pendingHash) return null;
     const currentHash = element.getAttribute(SOURCE_HASH_ATTRIBUTE);
-    if (existing && currentHash && sourceHash && currentHash !== sourceHash && !pendingHash) return null;
+    if (existing && currentHash && sourceHash && currentHash !== sourceHash && !pendingHash &&
+        !this.isSourceHashCurrent({element, sourceHash, mixedContent})) return null;
     if (existing) {
       const previousSourceId = existing.sourceId;
       const nextTableGroup = tableLinked ? this.getTableLinkedGroup(tableLinked) : null;
@@ -2864,7 +2960,7 @@ export class TranslationRenderer {
         existing.sourceHash = sourceHash ?? existing.sourceHash;
       }
       if (existing.sourceHash) element.setAttribute(SOURCE_HASH_ATTRIBUTE, existing.sourceHash);
-      element.removeAttribute(PENDING_SOURCE_HASH_ATTRIBUTE);
+      existing.pendingHash = null;
       this.applyRecordPresentation(existing);
       return existing.translation;
     }
@@ -2935,8 +3031,8 @@ export class TranslationRenderer {
     if (element.getAttribute(SESSION_ATTRIBUTE) === this.sessionId) {
       this.restoreSourceText(record);
       for (const name of ATTRIBUTE_NAMES) restoreAttribute(element, name, record.originalAttributes[name]);
-      this.unwrapSegment(record);
     }
+    this.releaseSegment(element);
     this.recordsByElement.delete(element);
   }
 
@@ -2973,6 +3069,7 @@ export class TranslationRenderer {
     for (const record of this.records.values()) this.removeRecord(record, reservationParents);
     flushGridLayoutReservations(reservationParents);
 
+    this.removeSegments();
     this.cancelScheduledGridExternalGroupSync();
     this.cancelScheduledLayoutSync();
     this.layoutObserver?.disconnect?.();
