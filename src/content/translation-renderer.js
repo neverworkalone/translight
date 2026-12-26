@@ -1162,8 +1162,12 @@ function canKeepParagraph({element, sourceTextNodes, replacementWrapper, transla
   if (child.parentNode !== element || element.childNodes.length !== 1 + Number(translation.parentNode === element)) {
     return false;
   }
+  // The generated block inherits alignment but resets letter spacing to
+  // normal, even when a non-default spacing comes from the parent.
   return !LAYOUT_DISPLAYS.has(sourceStyle.display) &&
-    ['fontFamily', 'fontWeight', 'fontStyle', 'color'].every((name) => sourceStyle[name] === parentStyle[name]);
+    (!sourceStyle.letterSpacing || sourceStyle.letterSpacing === 'normal') &&
+    ['fontFamily', 'fontWeight', 'fontStyle', 'color', 'textAlign']
+      .every((name) => sourceStyle[name] === parentStyle[name]);
 }
 
 function planPresentation(record, presentation) {

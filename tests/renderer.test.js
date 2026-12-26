@@ -2503,6 +2503,32 @@ describe('TranslationRenderer', () => {
     );
   });
 
+  it.each([
+    'text-align: center; letter-spacing: 3px',
+    'text-align: center',
+    'letter-spacing: 3px'
+  ])('keeps paragraph typography on translation-first text with %s', (style) => {
+    document.head.innerHTML = `<style>p { ${style} }</style>`;
+    const source = document.querySelector('#source');
+    const original = source.firstChild;
+    const renderer = new TranslationRenderer({
+      document, sessionId: 'paragraph-type', settings: {translationMode: 'translation-original'}
+    });
+    const label = renderer.insert({element: source, sourceId: 'paragraph', translatedText: '가나다라마바사'});
+    for (const displayStyle of [TRANSLATION_STYLES.HIGHLIGHT, TRANSLATION_STYLES.NONE]) {
+      renderer.updatePresentation({displayStyle});
+      expect(source.textContent).toBe('가나다라마바사');
+      expect(source.contains(original)).toBe(true);
+      expect(source.nextSibling).toBe(label);
+      expect(label.textContent).toBe('Original text');
+      expect(source.querySelector(`[${REPLACEMENT_TEXT_ATTRIBUTE}]`) !== null)
+        .toBe(displayStyle === TRANSLATION_STYLES.HIGHLIGHT);
+    }
+    renderer.removeAll();
+    expect(source.firstChild).toBe(original);
+    expect(document.body.innerHTML).toBe('<p id="source">Original text</p>');
+  });
+
   it('keeps the original paragraph and its text node through both bilingual orders and recovery', () => {
     const source = document.querySelector('#source');
     source.lang = 'en';
