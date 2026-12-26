@@ -107,6 +107,93 @@ describe('PageSession', () => {
       .toBe('First value Second value');
   });
 
+  it('tracks reordered, added and moved table links without duplicating a remaining single value', async () => {
+    const link = (i) => `<a href="#${i}">First value ${i}</a>`;
+    document.body.innerHTML = `<table><tr><td>${[0, 1, 2].map(link).join(' ')}</td>
+      <td>${[3, 4].map(link).join(' ')}</td></tr></table>`;
+    const [left, right] = document.querySelectorAll('td');
+    const [first, second, third] = left.querySelectorAll('a');
+    const translate = vi.fn(async (text) => `번역 ${text.at(-1)}`);
+    const session = new PageSession({
+      generation: 81, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    const check = async (cell, expected) => {
+      await vi.advanceTimersByTimeAsync(500);
+      const labels = [...cell.querySelectorAll('translight-translation')];
+      expect(labels.map((node) => node.textContent)).toEqual(expected.map((i) => `번역 ${i}`));
+      expect(cell.querySelectorAll('[data-translight-table-link-group]')).toHaveLength(expected.length > 1 ? 1 : 0);
+    };
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      await check(left, [0, 1, 2]);
+      left.prepend(third);
+      await check(left, [2, 0, 1]);
+      second.remove();
+      first.insertAdjacentHTML('beforebegin', link(5));
+      await check(left, [2, 5, 0]);
+      session.applySettings({translationMode: TRANSLATION_MODES.TRANSLATION_ONLY});
+      right.prepend(first);
+      await vi.advanceTimersByTimeAsync(500);
+      session.applySettings({translationMode: TRANSLATION_MODES.ORIGINAL_TRANSLATION});
+      await check(left, [2, 5]);
+      await check(right, [0, 3, 4]);
+      expect(translate).toHaveBeenCalledTimes(6);
+
+      // The destination sentence takes ownership of the moved link.
+      const prose = right.parentElement.insertCell();
+      prose.append('Read this story ', third);
+      await check(left, [5]);
+      await check(prose, [2]);
+      expect(session.renderer.hasRecord(third)).toBe(false);
+      left.querySelector('a').remove();
+      await check(left, []);
+      const paragraph = document.createElement('p');
+      document.body.append(paragraph);
+      paragraph.append('Read another story ', first);
+      await check(right, [3, 4]);
+      expect(session.renderer.hasRecord(first)).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+    expect(document.body.innerHTML).not.toContain('translight');
+    expect([...right.querySelectorAll('a')].map((item) => item.textContent))
+      .toEqual(['First value 3', 'First value 4']);
+    expect(first.textContent).toBe('First value 0');
+  });
+
+  it('uses the current table cell when a link moves during a shared translation request', async () => {
+    const links = (ids) => ids.map((i) => `<a href="#${i}">First value ${i}</a>`).join(' ');
+    document.body.innerHTML = `<table><tr><td>${links([0, 1, 2])}</td><td>${links([3, 4])}</td></tr></table>`;
+    const [left, right] = document.querySelectorAll('td');
+    let finish;
+    const translate = vi.fn(async (text) => text.endsWith('0')
+      ? new Promise((resolve) => { finish = resolve; })
+      : `번역 ${text.at(-1)}`);
+    const session = new PageSession({
+      generation: 81, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    vi.useFakeTimers();
+    try {
+      const started = session.start();
+      await vi.advanceTimersByTimeAsync(500);
+      right.prepend(left.querySelector('a'));
+      await vi.advanceTimersByTimeAsync(500);
+      finish('번역 0');
+      await started;
+      await vi.advanceTimersByTimeAsync(500);
+      const labels = (cell) => [...cell.querySelectorAll('translight-translation')].map((node) => node.textContent);
+      expect(labels(left)).toEqual(['번역 1', '번역 2']);
+      expect(labels(right)).toEqual(['번역 0', '번역 3', '번역 4']);
+      expect(translate).toHaveBeenCalledTimes(5);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('does not pass a Hangul-mixed block to the translation provider', async () => {
     const mixedText = `${'a'.repeat(18)}가나`; // 2 Hangul / 20 letters.
     const englishText = 'This is a pure English block.';

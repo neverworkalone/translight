@@ -234,7 +234,8 @@ function isWhitespaceText(node) {
 }
 
 function getLinkedTableItems(element) {
-  if (!element.matches?.('td,th') || element.closest?.(NAVIGATION_SELECTOR)) return [];
+  if (!element.matches?.('td,th')) return null;
+  if (element.closest?.(NAVIGATION_SELECTOR)) return [];
 
   const items = [];
   for (const node of Array.from(element.childNodes ?? [])) {
@@ -246,7 +247,7 @@ function getLinkedTableItems(element) {
     if (links.length !== 1 || links[0].closest('td,th') !== element) return [];
     items.push(node);
   }
-  return items.length > 1 ? items : [];
+  return items;
 }
 
 function isPhrasingContent(nodes) {
@@ -631,7 +632,7 @@ export function collectTranslationBlocks(
   root = globalThis.document?.body,
   {
     targetLanguage = 'ko', onExcluded, onHidden, splitSegments = true,
-    isActiveSource, isCurrentPresentation, onCurrentSource
+    isActiveSource, isCurrentPresentation, onCurrentSource, onTableLinkedGroup
   } = {}
 ) {
   if (!root || typeof root.querySelectorAll !== 'function') return [];
@@ -691,7 +692,7 @@ export function collectTranslationBlocks(
     }
 
     const linkedTableItems = getLinkedTableItems(element);
-    if (linkedTableItems.length > 1) {
+    if (linkedTableItems?.length > 1) {
       // A table cell can contain several independent linked values. Keep the
       // cell as the shared layout anchor, but translate each value separately
       // so the renderer can preserve a visible gap between their highlights.
@@ -740,10 +741,14 @@ export function collectTranslationBlocks(
       }
 
       if (canSplit) {
+        // The order can change even if all translations are already current.
+        onTableLinkedGroup?.(element, tableLinkedGroup);
         blocks.push(...linkedBlocks);
         return;
       }
     }
+    // Restore independent entries before reading the cell as one sentence.
+    if (linkedTableItems) onTableLinkedGroup?.(element, null);
     const indexedDescendants = candidateDescendantIndex.get(element);
     const hasSegmentDescendant = indexedDescendants?.hasSegmentDescendant ??
       Boolean(element.querySelector(SEGMENT_SELECTOR));

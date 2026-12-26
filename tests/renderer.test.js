@@ -3088,43 +3088,97 @@ describe('TranslationRenderer', () => {
     expect(cell.querySelector(`[${TABLE_LINK_GROUP_ATTRIBUTE}="true"]`)).toBeNull();
   });
 
-  it('keeps linked table placement writes linear as a cell grows', () => {
-    const measure = (itemCount, sessionId) => {
-      document.body.innerHTML = `
-        <table><tbody><tr><td id="multi-scale">
-          ${Array.from({length: itemCount}, (_, index) => `
-            <nobr><a href="#value-${index}">Table value ${index}</a></nobr>
-          `).join('')}
-        </td></tr></tbody></table>
-      `;
-      const renderer = new TranslationRenderer({document, sessionId});
-      const blocks = collectTranslationBlocks(document.body);
-      const nodePrototype = document.defaultView.Node.prototype;
-      const originalInsertBefore = nodePrototype.insertBefore;
-      let groupInsertions = 0;
-      nodePrototype.insertBefore = function(node, reference) {
-        if (this.getAttribute?.(TABLE_LINK_GROUP_ATTRIBUTE) === 'true') groupInsertions += 1;
-        return originalInsertBefore.call(this, node, reference);
+  it.each(['a', 'nobr'])('bounds linked table visits and placement writes for <%s> items', (tag) => {
+    const measure = (itemCount) => {
+      const items = Array.from({length: itemCount}, (_, index) => {
+        const link = `<a href="#${index}">First value ${index}</a>`;
+        return tag === 'a' ? link : `<nobr>${link}</nobr>`;
+      });
+      document.body.innerHTML = `<table><tbody><tr><td>${items.join(' ')}</td></tr></tbody></table>`;
+      const cell = document.querySelector('td');
+      const renderer = new TranslationRenderer({document, sessionId: `multi-link-scale-${itemCount}`});
+      const visits = {collection: 0, items: 0, records: 0, markers: 0, insertions: 0};
+      const countEntries = (collection, method, key) => {
+        const iterate = collection[method].bind(collection);
+        vi.spyOn(collection, method).mockImplementation(function* () {
+          for (const entry of iterate()) {
+            visits[key] += 1;
+            yield entry;
+          }
+        });
+      };
+      countEntries(cell.childNodes, Symbol.iterator, 'collection');
+      const insert = Node.prototype.insertBefore;
+      vi.spyOn(Node.prototype, 'insertBefore').mockImplementation(function (node, reference) {
+        if (this.hasAttribute?.(TABLE_LINK_GROUP_ATTRIBUTE)) visits.insertions += 1;
+        return insert.call(this, node, reference);
+      });
+
+      const countItems = (source) => {
+        source.items = new Proxy(source.items, {
+          get(items, key, receiver) {
+            if (/^\d+$/.test(String(key))) visits.items += 1;
+            return Reflect.get(items, key, receiver);
+          }
+        });
       };
 
       try {
-        for (const block of [...blocks].reverse()) {
+        const blocks = collectTranslationBlocks(document.body);
+        expect(blocks).toHaveLength(itemCount);
+        countItems(blocks[0].tableLinked.group);
+        for (const [i, block] of blocks.reverse().entries()) {
           renderer.insert({...block, translatedText: `번역 ${block.text}`});
+          if (i === 0) {
+            const group = renderer.tableLinkedGroups.get(cell);
+            for (const method of [Symbol.iterator, 'values', 'entries', 'keys']) {
+              countEntries(group.records, method, 'records');
+              countEntries(group.markers, method, 'markers');
+            }
+            vi.spyOn(group.element, 'querySelector');
+          }
         }
-        return {blocks, groupInsertions};
+        const group = renderer.tableLinkedGroups.get(cell).element;
+        const insertions = visits.insertions;
+        expect([...group.children].map((node) => node.textContent)).toEqual(
+          Array.from({length: itemCount}, (_, i) => `번역 First value ${i}`)
+        );
+        renderer.updatePresentation({translationMode: TRANSLATION_MODES.TRANSLATION_ORIGINAL});
+        renderer.updatePresentation({translationMode: TRANSLATION_MODES.TRANSLATION_ONLY});
+        renderer.updatePresentation({translationMode: TRANSLATION_MODES.ORIGINAL_TRANSLATION});
+        expect.soft(visits.insertions).toBeLessThanOrEqual(2 * itemCount);
+        expect.soft(visits.collection).toBeGreaterThanOrEqual(itemCount);
+        expect.soft(visits.collection).toBeLessThanOrEqual(3 * itemCount);
+        expect.soft(visits.items).toBeLessThanOrEqual(4 * itemCount);
+        expect.soft(visits.markers).toBeLessThanOrEqual(itemCount);
+
+        // A reorder without new requests should cost at most a pass over
+        // the records and a pass over the existing marker slots.
+        visits.collection = visits.items = visits.markers = 0;
+        cell.prepend(cell.querySelectorAll(tag)[itemCount - 1]);
+        collectTranslationBlocks(cell, {onTableLinkedGroup: (element, source) => {
+          countItems(source);
+          renderer.reconcileTableLinkedGroup(element, source);
+        }});
+        expect.soft(group.firstElementChild.textContent).toBe(`번역 First value ${itemCount - 1}`);
+        expect.soft(visits.collection).toBeLessThanOrEqual(3 * itemCount);
+        expect.soft(visits.items).toBeLessThanOrEqual(2 * itemCount);
+        expect.soft(visits.markers).toBeLessThanOrEqual(itemCount);
+        renderer.removeAll();
+        expect(group.isConnected).toBe(false);
+        expect.soft(visits.records).toBeLessThanOrEqual(itemCount);
+        expect.soft(group.querySelector.mock.calls.length).toBe(0);
+        return insertions;
       } finally {
-        nodePrototype.insertBefore = originalInsertBefore;
+        vi.restoreAllMocks();
         renderer.removeAll();
       }
     };
 
-    const smaller = measure(50, 'multi-link-scale-50');
-    const larger = measure(100, 'multi-link-scale-100');
-
-    expect(smaller.blocks).toHaveLength(50);
-    expect(larger.blocks).toHaveLength(100);
-    expect(smaller.groupInsertions).toBeLessThanOrEqual(51);
-    expect(larger.groupInsertions).toBeLessThanOrEqual(smaller.groupInsertions * 2);
+    const smaller = measure(50);
+    const larger = measure(100);
+    expect(smaller).toBeLessThanOrEqual(51);
+    expect(larger).toBeLessThanOrEqual(smaller * 2);
   });
 
   it('restores linked table presentation when switching translation modes', () => {
