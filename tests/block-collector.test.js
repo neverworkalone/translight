@@ -138,6 +138,40 @@ describe('collectTranslationBlocks', () => {
     ]);
   });
 
+  it('recognizes undeclared PSNProfiles guide prose without admitting labels or unrelated Latin text', () => {
+    const intro = 'There are four clues to examine in this crime scene:';
+    const step = 'Look up above the roof and you will see the reflection of a gun.';
+    const instruction = 'Examine the pocket to receive the clue.';
+    document.body.innerHTML = `
+      <div id="header"><div class="navigation">${intro}</div></div>
+      <div id="banner"><div class="guide-info">${step}</div></div>
+      <div class="fr-view guide">${step}</div>
+      <div id="sections"><div class="section-original"><div class="fr-view guide">
+        <h2>${intro}</h2>
+        <div>${intro}</div>
+        <div>${instruction}<br><br>Do not charge Ryan yet.</div>
+        <ul>
+          <li><strong>Revolver</strong> - ${step}</li>
+          <li>Found on the kitchen table.</li>
+          <li>Interview: Sam Smith</li><li>The the the the the.</li>
+          <li>In a box on a desk.</li>
+          <li>Clues in the kitchen and on the desk</li>
+          <li>Guía para The Last of Us.</li>
+          <li>Hola mundo, esta página está en español.</li>
+          <li>Bonjour, cette page est en français. ${step}</li>
+          <li>Dies ist ein deutscher Beispielsatz.</li>
+          <li>이 문장은 한국어로 작성된 설명입니다. ${step}</li>
+          <li lang="fr">${step}</li><li translate="no">${step}</li>
+        </ul>
+        <nav><div>${step}</div></nav>
+      </div></div></div>
+    `;
+
+    expect(collectTranslationBlocks(document.body).map(({text}) => text)).toEqual([
+      intro, instruction, 'Do not charge Ryan yet.', `Revolver - ${step}`, 'Found on the kitchen table.'
+    ]);
+  });
+
   it('keeps PSNProfiles shell chrome out while the guide body is still mounting', () => {
     document.body.innerHTML = `
       <div id="header">

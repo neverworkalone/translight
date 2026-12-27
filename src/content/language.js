@@ -43,9 +43,8 @@ const ENGLISH_SHORT_LABEL_WORDS = new Set([
   'untitled', 'visible', 'visit', 'why', 'win', 'world', 'yes'
 ]);
 
-// Function words are supporting evidence only. They are deliberately not
-// counted as English signals by themselves because words such as "no", "a",
-// "in", and "text" also occur in other Latin-script languages.
+// Function words normally provide supporting evidence only. Words such as
+// "no", "a", and "in" also occur in other Latin-script languages.
 const ENGLISH_FUNCTION_WORDS = new Set([
   'a', 'about', 'after', 'all', 'also', 'an', 'and', 'are', 'as', 'at', 'be',
   'been', 'before', 'between', 'both', 'but', 'by', 'can', 'could', 'did',
@@ -120,7 +119,20 @@ function hasCompetingLanguageSignal(uniqueWords) {
   });
 }
 
-function hasEnglishSignal(value) {
+function hasGuideSentenceSignal(element, value, uniqueWords, functionWords) {
+  // PSNProfiles instructions often use base verbs and names with no lexical
+  // anchor or suffix. Require sentence punctuation and distinct grammatical
+  // evidence. A capitalized "The" in a game title is not such evidence.
+  if (!element || uniqueWords.size < 5 || functionWords.size < 2 || !/[.!?:]$/u.test(value)) return false;
+  if (!/\b(?:the|[Tt]his|[Tt]here|[Yy]ou|[Yy]our|him|them|[Dd]o not)\b/u.test(value)) return false;
+
+  // Use the same local scope before and after a br-delimited instruction
+  // acquires its display wrapper. Never scan the guide for context.
+  return element.matches('div,li,:is(div,li) > [data-translight-segment="true"]') &&
+    Boolean(element.closest('#sections .section-original > .fr-view.guide'));
+}
+
+function hasEnglishSignal(value, element) {
   const words = String(value ?? '').toLowerCase().match(WORD_PATTERN) ?? [];
   const uniqueWords = new Set(words);
   const discriminativeWords = new Set(
@@ -140,7 +152,8 @@ function hasEnglishSignal(value) {
   // prose when paired with multiple function words, even if the prose has no
   // high-confidence content word in this deliberately small vocabulary.
   if (discriminativeWords.size === 0) {
-    return morphologyWords.size >= 1 && functionWords.size >= 2;
+    return (morphologyWords.size >= 1 && functionWords.size >= 2) ||
+      hasGuideSentenceSignal(element, value, uniqueWords, functionWords);
   }
 
   // Short labels do not have enough context for a confidence score. Accept
@@ -249,7 +262,7 @@ export function isTranslatableBlock(element, text, targetLanguage = 'ko') {
 
   return target === 'ko' &&
     stats.latinCount >= LANGUAGE_MIN_LATIN_LETTERS &&
-    hasEnglishSignal(text);
+    hasEnglishSignal(text, element);
 }
 
 export function isTranslatableText(text, targetLanguage = 'ko') {
