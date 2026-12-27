@@ -3449,6 +3449,58 @@ describe('PageSession', () => {
     document.documentElement.removeAttribute('lang');
   });
 
+  it('keeps undeclared PSNProfiles steps separate through link display, edits and restart', async () => {
+    const intro = 'This is the first English paragraph.';
+    const step = 'For the rest of the case, see the main guide below.';
+    const markup = '<div id="sections"><div class="section-original"><div class="fr-view guide">' +
+      intro + '<br><br>For the rest of the case, see the <a href="#guide"><strong>main guide</strong></a> below.' +
+      '</div></div></div>';
+    document.body.innerHTML = markup;
+    const guide = document.querySelector('.guide');
+    const link = guide.querySelector('a');
+    const sentence = '나머지 사건은 아래의 주요 가이드를 참조하세요.';
+    const translate = vi.fn(async text => {
+      if (text === 'main guide') return '주요 가이드';
+      return text === step ? sentence : '첫 문단입니다.';
+    });
+    const session = new PageSession({
+      generation: 64, document, settings: {translatePageTitle: false}, provider: makeProvider({translate})
+    });
+    vi.useFakeTimers();
+    try {
+      await session.start();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(translate.mock.calls.map(([text]) => text)).toEqual([intro, step]);
+      expect(guide.textContent).toBe(intro + '첫 문단입니다.' + step + sentence);
+      session.applySettings({translationMode: 'translation-original'});
+      expect(guide.textContent).toBe('첫 문단입니다.' + intro + sentence + step);
+      session.applySettings({translationMode: 'translation-only'});
+      await vi.advanceTimersByTimeAsync(500);
+      expect(guide.textContent).toBe('첫 문단입니다.' + sentence);
+      expect(link.textContent).toBe('주요 가이드');
+      expect(link.getAttribute('href')).toBe('#guide');
+      expect(translate.mock.calls.map(([text]) => text)).toEqual([intro, step, 'main guide']);
+      session.stop();
+      expect(document.body.innerHTML).toBe(markup);
+      session.applySettings({translationMode: 'original-translation'});
+      await session.start();
+      expect(guide.querySelector('a')).toBe(link);
+      expect(guide.textContent).toContain(sentence);
+      guide.lang = 'fr';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(guide.textContent).toBe(intro + step);
+      guide.removeAttribute('lang');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(guide.textContent).toBe(intro + '첫 문단입니다.' + step + sentence);
+      session.stop();
+      expect(document.body.innerHTML).toBe(markup);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      session.stop({notify: false});
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps the live link in the original sentence through both bilingual orders and restart', async () => {
     const markup = '<p>You can <a href="/terms">read the policy</a> before signing up.</p>';
     document.body.innerHTML = markup;
@@ -5021,12 +5073,20 @@ describe('PageSession', () => {
 });
 
 describe('Segment processing costs', () => {
-  it.each([false, true])('bounds observed display and teardown work (collapse=%s)', async (collapse) => {
+  it.each(['display', 'collapse', 'PSNProfiles'])('bounds observed %s and teardown work', async (scenario) => {
+    const collapse = scenario === 'collapse';
+    const guide = scenario === 'PSNProfiles';
     const measure = async (count) => {
       const ids = Array.from({length: count / 2}, (_, index) => index + 100);
-      document.body.innerHTML = '<main lang="en"><p>' +
-        ids.map((id) => `English paragraph ${id}.`).join('\n\n') + '</p><p>' +
-        ids.map((id) => `<b>Review ${id}</b> from a guest.`).join('<br><br>') + '</p></main>';
+      document.body.innerHTML = guide
+        ? '<div id="header"><div class="navigation"></div></div><div id="banner"><div class="guide-info"></div></div>' +
+          '<main id="sections"><div class="section-original"><div class="fr-view guide">' +
+          ids.map(id => `Here you will solve a <strong>puzzle ${id}</strong> on the wall.`).join('<br><br>') +
+          '<ul>' + ids.map(id => `<li><strong>Note ${id}</strong> - Look at the map on the desk.</li>`).join('') +
+          '</ul></div></div></main>'
+        : '<main lang="en"><p>' +
+          ids.map((id) => `English paragraph ${id}.`).join('\n\n') + '</p><p>' +
+          ids.map((id) => `<b>Review ${id}</b> from a guest.`).join('<br><br>') + '</p></main>';
       const main = document.querySelector('main');
       const original = main.firstChild.firstChild;
       const size = main.textContent.length;
@@ -5059,6 +5119,16 @@ describe('Segment processing costs', () => {
         track(Node.prototype, 'textContent', 'characters');
         track(CharacterData.prototype, 'data', 'characters');
         const timers = vi.spyOn(globalThis, 'setTimeout');
+        const frames = vi.spyOn(window, 'requestAnimationFrame');
+        const styles = vi.spyOn(window, 'getComputedStyle');
+        const rects = vi.spyOn(Element.prototype, 'getBoundingClientRect');
+        const widths = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get');
+        const queries = vi.spyOn(document, 'querySelector');
+        if (guide) {
+          work.elements = 0;
+          track(Element.prototype, 'firstElementChild', 'elements');
+          track(Element.prototype, 'nextElementSibling', 'elements');
+        }
         observer.observe(main, {subtree: true, childList: true, attributes: true, characterData: true});
         await session.start();
         await vi.advanceTimersByTimeAsync(500);
@@ -5088,6 +5158,16 @@ describe('Segment processing costs', () => {
         }
         expect(translate).toHaveBeenCalledTimes(count + (collapse ? 2 : 0));
         expect(displayed).toBe(count);
+        if (guide) {
+          work.styles = styles.mock.calls.length;
+          work.layout = rects.mock.calls.length + widths.mock.calls.length;
+          expect(work.elements).toBeLessThanOrEqual(6 * count);
+          expect(work.styles).toBeLessThanOrEqual(24 * count);
+          expect(work.layout).toBeLessThanOrEqual(2 * count);
+          // The startup probe and collection each check both shell markers once.
+          expect(queries.mock.calls.length).toBeLessThanOrEqual(4);
+          expect(frames).not.toHaveBeenCalled();
+        }
         expect(timers.mock.calls.length).toBeLessThanOrEqual(2);
         expect(vi.getTimerCount()).toBe(0);
       } finally {
